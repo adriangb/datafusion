@@ -548,6 +548,8 @@ fn try_split_projection(
     let child = repartition.input();
     let child_schema = child.schema();
     let passthrough_indices = collect_outer_columns(projection.expr(), &leaves)?;
+    // The lower projection would extract nothing and prune nothing. The result
+    // would be the same plan with an identity projection added.
     if leaves.is_empty() && passthrough_indices.len() == child_schema.fields().len() {
         return Ok(None);
     }
@@ -577,6 +579,10 @@ fn try_split_projection(
     let new_child = new_child
         .transform_down(remove_unnecessary_projections)
         .data()?;
+    // A child can accept the lower projection and only move it down, as
+    // `CoalescePartitionsExec` does. An additional `ProjectionExec` means that no
+    // operator absorbed it, and pruning alone may not pay for a new operator.
+    // This does not apply to a split that extracts leaves.
     if leaves.is_empty() && count_projections(&new_child)? > count_projections(child)? {
         return Ok(None);
     }
@@ -748,7 +754,7 @@ mod test {
     use insta::assert_snapshot;
     use std::sync::Arc;
 
-    // Both cases are unit tests because SQL does not plan them.
+    // Unit tests, because no SQL is known that plans these two shapes.
     fn split_over(
         child: impl FnOnce(Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan>,
         partitioning: Partitioning,
