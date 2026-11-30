@@ -21,6 +21,7 @@ use datafusion_common::{JoinSide, JoinType, Result, internal_datafusion_err};
 use datafusion_expr::ExpressionPlacement;
 use datafusion_physical_expr::expressions::{Column, LambdaExpr, LambdaVariable};
 use datafusion_physical_expr::projection::ProjectionExpr;
+use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{conjunction, split_conjunction};
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, is_volatile};
 use datafusion_physical_plan::joins::NestedLoopJoinExec;
@@ -545,9 +546,58 @@ fn try_split_projection(
     // column used *only* inside an extracted leaf must be dropped, otherwise the
     // source keeps reading it: for `s['a'] + 1` that would read the whole struct
     // alongside the extracted field, which is worse than not splitting at all.
+    let mut passthrough_indices = collect_outer_columns(projection.expr(), &leaves)?;
+    let Some(split) =
+        split_passing_through(projection, repartition, &leaves, &passthrough_indices)?
+    else {
+        return Ok(None);
+    };
+    if keeps_orderings(plan, &split)? {
+        return Ok(Some(split));
+    }
+
+    // An ordering of the output can depend on a column that no expression reads:
+    // `c = a + b` with input sorted by `c` sorts `a + b`. An ancestor may rely on
+    // it, so also pass through the columns that the input is sorted by. This can
+    // keep a column of an ordering that nobody needs, but it still prunes the rest.
+    let minimal_len = passthrough_indices.len();
+    for ordering in repartition
+        .input()
+        .equivalence_properties()
+        .oeq_class()
+        .iter()
+    {
+        for sort_expr in ordering.iter() {
+            passthrough_indices.extend(
+                collect_columns(&sort_expr.expr)
+                    .iter()
+                    .map(|column| column.index()),
+            );
+        }
+    }
+    passthrough_indices.sort_unstable();
+    passthrough_indices.dedup();
+    if passthrough_indices.len() == minimal_len {
+        return Ok(None);
+    }
+    let split =
+        split_passing_through(projection, repartition, &leaves, &passthrough_indices)?;
+    Ok(match split {
+        Some(split) if keeps_orderings(plan, &split)? => Some(split),
+        _ => None,
+    })
+}
+
+/// Splits `projection` so that the lower part outputs `leaves` and the child
+/// columns at `passthrough_indices`, or returns `None` if that does not help.
+fn split_passing_through(
+    projection: &ProjectionExec,
+    repartition: &RepartitionExec,
+    leaves: &[Arc<dyn PhysicalExpr>],
+    passthrough_indices: &[usize],
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let child = repartition.input();
     let child_schema = child.schema();
-    let passthrough_indices = collect_outer_columns(projection.expr(), &leaves)?;
     // The lower projection would extract nothing and prune nothing. The result
     // would be the same plan with an identity projection added.
     if leaves.is_empty() && passthrough_indices.len() == child_schema.fields().len() {
@@ -594,8 +644,8 @@ fn try_split_projection(
             Ok(ProjectionExpr {
                 expr: rewrite_outer_expr(
                     Arc::clone(&proj_expr.expr),
-                    &leaves,
-                    &passthrough_indices,
+                    leaves,
+                    passthrough_indices,
                     child_schema.fields().len(),
                 )?,
                 alias: proj_expr.alias.clone(),
@@ -611,24 +661,30 @@ fn try_split_projection(
     )?;
     // `try_new` would derive the output schema from the expressions alone and
     // drop the metadata the planner set, which `schema_check` then rejects.
-    let new_projection: Arc<dyn ExecutionPlan> =
-        Arc::new(ProjectionExec::try_new_with_schema_metadata(
+    Ok(Some(Arc::new(
+        ProjectionExec::try_new_with_schema_metadata(
             new_exprs,
             new_repartition,
             projection.schema().as_ref(),
-        )?);
+        )?,
+    )))
+}
 
-    // An ordering of the output can depend on a column that no expression reads:
-    // `c = a + b` with input sorted by `c` sorts `a + b`. An ancestor may rely on
-    // it. `preserve_order` does not tell, because a repartition of a single input
-    // partition keeps the order without it.
-    let new_properties = new_projection.equivalence_properties();
-    for ordering in plan.equivalence_properties().oeq_class().iter() {
+/// Returns true if `new_plan` satisfies every output ordering of `old_plan`.
+///
+/// `RepartitionExec::preserve_order` is not enough to decide this, because a
+/// repartition of a single input partition keeps the order without it.
+fn keeps_orderings(
+    old_plan: &Arc<dyn ExecutionPlan>,
+    new_plan: &Arc<dyn ExecutionPlan>,
+) -> Result<bool> {
+    let new_properties = new_plan.equivalence_properties();
+    for ordering in old_plan.equivalence_properties().oeq_class().iter() {
         if !new_properties.ordering_satisfy(ordering.iter().cloned())? {
-            return Ok(None);
+            return Ok(false);
         }
     }
-    Ok(Some(new_projection))
+    Ok(true)
 }
 
 fn count_projections(plan: &Arc<dyn ExecutionPlan>) -> Result<usize> {

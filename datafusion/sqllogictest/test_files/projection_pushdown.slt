@@ -3241,9 +3241,9 @@ logical_plan
 05)--------TableScan: ordered projection=[c, a, b, s], partial_filters=[ordered.c = ordered.a + ordered.b, get_field(ordered.s, Utf8("v")) >= Int64(2)]
 physical_plan
 01)SortPreservingMergeExec: [k@0 ASC NULLS LAST]
-02)--ProjectionExec: expr=[a@2 + b@3 as k]
-03)----RepartitionExec: partitioning=RoundRobinBatch(8), input_partitions=2, preserve_order=true, sort_exprs=c@1 ASC NULLS LAST
-04)------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/1.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/2.parquet]]}, projection=[get_field(s@3, v) as __datafusion_extracted_1, c, a, b], output_ordering=[c@1 ASC NULLS LAST], file_type=parquet, predicate=c@0 = a@1 + b@2 AND get_field(s@3, v) >= 2
+02)--ProjectionExec: expr=[a@1 + b@2 as k]
+03)----RepartitionExec: partitioning=RoundRobinBatch(8), input_partitions=2, preserve_order=true, sort_exprs=c@0 ASC NULLS LAST
+04)------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/1.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/2.parquet]]}, projection=[c, a, b], output_ordering=[c@0 ASC NULLS LAST], file_type=parquet, predicate=c@0 = a@1 + b@2 AND get_field(s@3, v) >= 2
 
 query I
 SELECT a + b AS k FROM ordered WHERE c = a + b AND s['v'] >= 2 ORDER BY k;
@@ -3271,9 +3271,9 @@ logical_plan
 05)--------TableScan: ordered projection=[c, a, b, s], partial_filters=[ordered.c = ordered.a + ordered.b, ordered.b >= Int64(2), get_field(ordered.s, Utf8("v")) < Int64(9)]
 physical_plan
 01)SortPreservingMergeExec: [k@0 ASC NULLS LAST]
-02)--ProjectionExec: expr=[a@2 + b@3 as k, __datafusion_extracted_2@4 + 1 as v]
-03)----RepartitionExec: partitioning=RoundRobinBatch(8), input_partitions=2, preserve_order=true, sort_exprs=c@1 ASC NULLS LAST
-04)------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/1.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/2.parquet]]}, projection=[get_field(s@3, v) as __datafusion_extracted_1, c, a, b, get_field(s@3, v) as __datafusion_extracted_2], output_ordering=[c@1 ASC NULLS LAST], file_type=parquet, predicate=c@0 = a@1 + b@2 AND b@2 >= 2 AND get_field(s@3, v) < 9, pruning_predicate=b_null_count@1 != row_count@2 AND b_max@0 >= 2, required_guarantees=[]
+02)--ProjectionExec: expr=[a@1 + b@2 as k, __datafusion_extracted_2@3 + 1 as v]
+03)----RepartitionExec: partitioning=RoundRobinBatch(8), input_partitions=2, preserve_order=true, sort_exprs=c@0 ASC NULLS LAST
+04)------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/1.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/2.parquet]]}, projection=[c, a, b, get_field(s@3, v) as __datafusion_extracted_2], output_ordering=[c@0 ASC NULLS LAST], file_type=parquet, predicate=c@0 = a@1 + b@2 AND b@2 >= 2 AND get_field(s@3, v) < 9, pruning_predicate=b_null_count@1 != row_count@2 AND b_max@0 >= 2, required_guarantees=[]
 
 query II
 SELECT a + b AS k, s['v'] + 1 AS v FROM ordered WHERE c = a + b AND b >= 2 AND s['v'] < 9 ORDER BY k;
