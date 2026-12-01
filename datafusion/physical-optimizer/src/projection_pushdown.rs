@@ -70,11 +70,11 @@ impl PhysicalOptimizerRule for ProjectionPushdown {
             .map(|t| t.data)?;
 
         // Push what can already descend, then split the projections that are
-        // stuck above a `RepartitionExec`. The split needs no cleanup pass of
-        // its own: it settles the subtree it changes, and the outer projection
-        // it leaves either keeps every expression a plain column, and is then
-        // no narrower than the new child, or it narrows and holds a computed
-        // one. `RepartitionExec` declines both.
+        // stuck above a `RepartitionExec`. This needs no cleanup pass
+        // after it: a split that only prunes settles the subtree it changes. The
+        // outer projection that a split leaves either keeps every expression a
+        // plain column, and is then no narrower than the new child, or it narrows
+        // and holds a computed one. `RepartitionExec` declines both.
         let plan = plan.transform_down(remove_unnecessary_projections).data()?;
         plan.transform_down(|plan| {
             Ok(match try_split_projection(&plan)? {
@@ -626,9 +626,13 @@ fn split_passing_through(
     let Some(new_child) = child.try_swapping_with_projection(&lower_projection)? else {
         return Ok(None);
     };
-    let new_child = new_child
-        .transform_down(remove_unnecessary_projections)
-        .data()?;
+    let new_child = if leaves.is_empty() {
+        new_child
+            .transform_down(remove_unnecessary_projections)
+            .data()?
+    } else {
+        new_child
+    };
     // A child can accept the lower projection and only move it down, as
     // `CoalescePartitionsExec` does. An additional `ProjectionExec` means that no
     // operator absorbed it, and pruning alone may not pay for a new operator.
