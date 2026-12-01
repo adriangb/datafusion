@@ -3535,9 +3535,9 @@ logical_plan
 02)--Filter: ordered_one.c = ordered_one.a + ordered_one.b
 03)----TableScan: ordered_one projection=[c, a, b], partial_filters=[ordered_one.c = ordered_one.a + ordered_one.b]
 physical_plan
-01)ProjectionExec: expr=[a@1 + b@2 as k]
-02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
-03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/1.parquet]]}, projection=[c, a, b], output_ordering=[c@0 ASC NULLS LAST], file_type=parquet, predicate=c@0 = a@1 + b@2
+01)ProjectionExec: expr=[a@0 + b@1 as k]
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/1.parquet]]}, projection=[a, b], file_type=parquet, predicate=c@0 = a@1 + b@2
 
 # The same for a sort by another key, which does not rely on the order of its input.
 query TT
@@ -3551,9 +3551,9 @@ logical_plan
 physical_plan
 01)SortPreservingMergeExec: [m@1 ASC NULLS LAST]
 02)--SortExec: expr=[m@1 ASC NULLS LAST], preserve_partitioning=[true]
-03)----ProjectionExec: expr=[a@1 + b@2 as k, b@2 % 3 as m]
-04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
-05)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/1.parquet]]}, projection=[c, a, b], output_ordering=[c@0 ASC NULLS LAST], file_type=parquet, predicate=c@0 = a@1 + b@2
+03)----ProjectionExec: expr=[a@0 + b@1 as k, b@1 % 3 as m]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/1.parquet]]}, projection=[a, b], file_type=parquet, predicate=c@0 = a@1 + b@2
 
 # An ordered limit does rely on it.
 query TT
@@ -3582,9 +3582,9 @@ logical_plan
 02)--Filter: ordered_one.c = ordered_one.a + ordered_one.b
 03)----TableScan: ordered_one projection=[c, a, b, s], partial_filters=[ordered_one.c = ordered_one.a + ordered_one.b]
 physical_plan
-01)ProjectionExec: expr=[__datafusion_leaf_0@3 + 1 as l, a@1 + b@2 as k]
-02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
-03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/1.parquet]]}, projection=[c, a, b, get_field(s@3, v) as __datafusion_leaf_0], output_ordering=[c@0 ASC NULLS LAST], file_type=parquet, predicate=c@0 = a@1 + b@2
+01)ProjectionExec: expr=[__datafusion_leaf_0@2 + 1 as l, a@0 + b@1 as k]
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/1.parquet]]}, projection=[a, b, get_field(s@3, v) as __datafusion_leaf_0], file_type=parquet, predicate=c@0 = a@1 + b@2
 
 statement ok
 RESET datafusion.optimizer.enable_leaf_expression_pushdown;
