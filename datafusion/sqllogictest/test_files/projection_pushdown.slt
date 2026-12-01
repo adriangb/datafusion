@@ -2967,6 +2967,68 @@ SELECT val, val AS val2, period + 1 AS p FROM predicate_only WHERE timestamp >= 
 28 28 13
 35 35 16
 
+# A filter that the scan absorbs only in part. `FilterExec` keeps its own input,
+# so `timestamp`, which only the absorbed conjunct reads, still crosses the
+# repartition.
+query TT
+EXPLAIN SELECT val * period AS k FROM predicate_only WHERE timestamp >= 2 AND attrs IS DISTINCT FROM named_struct('name', 'x', 'unused', 1);
+----
+logical_plan
+01)Projection: predicate_only.val * predicate_only.period AS k
+02)--Filter: predicate_only.timestamp >= Int64(2) AND predicate_only.attrs IS DISTINCT FROM Struct({name:x,unused:1})
+03)----TableScan: predicate_only projection=[timestamp, period, val, attrs], partial_filters=[predicate_only.timestamp >= Int64(2), predicate_only.attrs IS DISTINCT FROM Struct({name:x,unused:1})]
+physical_plan
+01)ProjectionExec: expr=[val@0 * period@1 as k]
+02)--FilterExec: attrs@3 IS DISTINCT FROM {name:x,unused:1}, projection=[val@2, period@1]
+03)----RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/predicate_only.parquet]]}, projection=[timestamp, period, val, attrs], file_type=parquet, predicate=timestamp@0 >= 2, pruning_predicate=timestamp_null_count@1 != row_count@2 AND timestamp_max@0 >= 2, required_guarantees=[]
+
+query I rowsort
+SELECT val * period AS k FROM predicate_only WHERE timestamp >= 2 AND attrs IS DISTINCT FROM named_struct('name', 'x', 'unused', 1);
+----
+189
+336
+525
+84
+
+# The input is sorted by two columns and the output only by the first. `val` can
+# still be pruned, because the output keeps its ordering without it.
+statement ok
+COPY (SELECT * FROM predicate_only ORDER BY timestamp, val)
+TO 'test_files/scratch/projection_pushdown/two_keys.parquet'
+STORED AS PARQUET;
+
+statement ok
+CREATE EXTERNAL TABLE two_keys STORED AS PARQUET
+LOCATION 'test_files/scratch/projection_pushdown/two_keys.parquet'
+WITH ORDER (timestamp ASC, val ASC);
+
+query TT
+EXPLAIN SELECT timestamp, timestamp + period AS k FROM two_keys WHERE val > 1 ORDER BY timestamp;
+----
+logical_plan
+01)Sort: two_keys.timestamp ASC NULLS LAST
+02)--Projection: two_keys.timestamp, two_keys.timestamp + two_keys.period AS k
+03)----Filter: two_keys.val > Int64(1)
+04)------TableScan: two_keys projection=[timestamp, period, val], partial_filters=[two_keys.val > Int64(1)]
+physical_plan
+01)SortPreservingMergeExec: [timestamp@0 ASC NULLS LAST]
+02)--ProjectionExec: expr=[timestamp@0 as timestamp, timestamp@0 + period@1 as k]
+03)----RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/two_keys.parquet]]}, projection=[timestamp, period], output_ordering=[timestamp@0 ASC NULLS LAST], file_type=parquet, predicate=val@2 > 1, pruning_predicate=val_null_count@1 != row_count@2 AND val_max@0 > 1, required_guarantees=[]
+
+query II
+SELECT timestamp, timestamp + period AS k FROM two_keys WHERE val > 1 ORDER BY timestamp;
+----
+1 4
+2 8
+3 12
+4 16
+5 20
+
+statement ok
+DROP TABLE two_keys;
+
 # No input column is read. The scan must still output the matching row count.
 query TT
 EXPLAIN SELECT random() >= 0 AS b FROM predicate_only WHERE timestamp >= 2;
