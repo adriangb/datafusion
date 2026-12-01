@@ -3508,9 +3508,20 @@ logical_plan
 02)--Projection: constant_c.a + constant_c.b + Int64(1) AS k, constant_c.a
 03)----Filter: constant_c.c = constant_c.a + constant_c.b AND constant_c.c + Int64(1) = Int64(7)
 04)------TableScan: constant_c projection=[c, a, b], partial_filters=[constant_c.c = constant_c.a + constant_c.b, constant_c.c + Int64(1) = Int64(7)]
+physical_plan
+01)SortPreservingMergeExec: [k@0 ASC NULLS LAST, a@1 ASC NULLS LAST]
+02)--SortExec: expr=[a@1 ASC NULLS LAST], preserve_partitioning=[true]
+03)----ProjectionExec: expr=[a@1 + b@2 + 1 as k, a@1 as a]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+05)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/constant.parquet]]}, projection=[c, a, b], file_type=parquet, predicate=c@0 = a@1 + b@2 AND c@0 + 1 = 7, sort_order_for_reorder=[a@1 ASC NULLS LAST]
 
-query error SanityCheckPlan: order and distribution requirements stopped holding after physical optimizer rule 'ProjectionPushdown'
+query II
 SELECT a + b + 1 AS k, a FROM constant_c WHERE c = a + b AND c + 1 = 7 ORDER BY k, a;
+----
+7 -1
+7 4
+7 5
+7 9
 
 statement ok
 DROP TABLE constant_c;
