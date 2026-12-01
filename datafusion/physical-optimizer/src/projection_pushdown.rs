@@ -520,10 +520,8 @@ fn leaf_column_name(index: usize) -> String {
 /// a column unread that only a predicate the source absorbed still needs.
 /// Splitting leaves the computation above the repartition, still parallelised.
 ///
-/// The child of the repartition decides whether to take the lower part, and an
-/// operator may take it without absorbing it: `CoalescePartitionsExec` puts it
-/// below itself. A split that only prunes is therefore kept only if it leaves
-/// no additional `ProjectionExec` in the plan.
+/// The child of the repartition may decline the lower part. A lower part that
+/// only prunes then stays below the repartition as a `ProjectionExec`.
 fn try_split_projection(
     plan: &Arc<dyn ExecutionPlan>,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
@@ -551,10 +549,13 @@ fn try_split_projection(
     }
     let lower_projection = lower_projection(child, &leaves, &passthrough_indices)?;
 
-    // A child that declines the lower projection would leave it in the plan,
-    // where it helps nobody.
-    let Some(new_child) = child.try_swapping_with_projection(&lower_projection)? else {
-        return Ok(None);
+    let new_child = match child.try_swapping_with_projection(&lower_projection)? {
+        Some(new_child) => new_child,
+        // A sort or a window declines a projection that drops its key, but the key
+        // need not cross the repartition. Dropping a column costs almost nothing.
+        None if leaves.is_empty() => Arc::new(lower_projection),
+        // A leaf extracted here would no longer run in parallel.
+        None => return Ok(None),
     };
     let new_child = if leaves.is_empty() {
         new_child
@@ -563,13 +564,6 @@ fn try_split_projection(
     } else {
         new_child
     };
-    // A child can accept the lower projection and only move it down, as
-    // `CoalescePartitionsExec` does. An additional `ProjectionExec` means that no
-    // operator absorbed it, and pruning alone may not pay for a new operator.
-    // This does not apply to a split that extracts leaves.
-    if leaves.is_empty() && count_projections(&new_child)? > count_projections(child)? {
-        return Ok(None);
-    }
 
     let split =
         rebuild_split(projection, &leaves, &passthrough_indices, child, new_child)?;
@@ -697,15 +691,6 @@ fn keeps_orderings(
         }
     }
     Ok(true)
-}
-
-fn count_projections(plan: &Arc<dyn ExecutionPlan>) -> Result<usize> {
-    let mut count = 0;
-    plan.apply(|node| {
-        count += usize::from(node.is::<ProjectionExec>());
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    Ok(count)
 }
 
 /// Collects the distinct outermost [`ExpressionPlacement::MoveTowardsLeafNodes`]
@@ -845,16 +830,17 @@ mod test {
     }
 
     #[test]
-    fn split_does_not_strand_projection_below_coalesce() -> Result<()> {
+    fn split_prunes_below_coalesce() -> Result<()> {
         let plan = split_over(
             |input| Arc::new(CoalescePartitionsExec::new(input)),
             Partitioning::RoundRobinBatch(4),
         )?;
         assert_snapshot!(plan, @r"
-        ProjectionExec: expr=[b@1 + 1 as v]
+        ProjectionExec: expr=[b@0 + 1 as v]
           RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
             CoalescePartitionsExec
-              EmptyExec
+              ProjectionExec: expr=[b@1 as b]
+                EmptyExec
         ");
         Ok(())
     }
