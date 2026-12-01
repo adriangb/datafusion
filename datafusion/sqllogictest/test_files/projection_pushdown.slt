@@ -3484,6 +3484,100 @@ SELECT a * b AS k FROM (SELECT * FROM ordered WHERE a >= 0 ORDER BY c LIMIT 100)
 81
 9
 
+# `c` makes `k` constant, so the plan sorts by `a` alone. No expression reads `c`,
+# but `k` is no longer known to be constant without it.
+query I
+COPY (
+  SELECT column1 AS c, column2 AS a, column3 AS b
+  FROM VALUES (6, 5, 1), (6, 4, 2), (6, -1, 7), (6, 9, -3)
+)
+TO 'test_files/scratch/projection_pushdown/constant.parquet'
+STORED AS PARQUET;
+----
+4
+
+statement ok
+CREATE EXTERNAL TABLE constant_c STORED AS PARQUET
+LOCATION 'test_files/scratch/projection_pushdown/constant.parquet';
+
+query TT
+EXPLAIN SELECT a + b + 1 AS k, a FROM constant_c WHERE c = a + b AND c + 1 = 7 ORDER BY k, a;
+----
+logical_plan
+01)Sort: k ASC NULLS LAST, constant_c.a ASC NULLS LAST
+02)--Projection: constant_c.a + constant_c.b + Int64(1) AS k, constant_c.a
+03)----Filter: constant_c.c = constant_c.a + constant_c.b AND constant_c.c + Int64(1) = Int64(7)
+04)------TableScan: constant_c projection=[c, a, b], partial_filters=[constant_c.c = constant_c.a + constant_c.b, constant_c.c + Int64(1) = Int64(7)]
+
+query error SanityCheckPlan: order and distribution requirements stopped holding after physical optimizer rule 'ProjectionPushdown'
+SELECT a + b + 1 AS k, a FROM constant_c WHERE c = a + b AND c + 1 = 7 ORDER BY k, a;
+
+statement ok
+DROP TABLE constant_c;
+
+# No operator relies on the ordering of `k`, so the split can drop `c`.
+query TT
+EXPLAIN SELECT a + b AS k FROM ordered_one WHERE c = a + b;
+----
+logical_plan
+01)Projection: ordered_one.a + ordered_one.b AS k
+02)--Filter: ordered_one.c = ordered_one.a + ordered_one.b
+03)----TableScan: ordered_one projection=[c, a, b], partial_filters=[ordered_one.c = ordered_one.a + ordered_one.b]
+physical_plan
+01)ProjectionExec: expr=[a@1 + b@2 as k]
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/1.parquet]]}, projection=[c, a, b], output_ordering=[c@0 ASC NULLS LAST], file_type=parquet, predicate=c@0 = a@1 + b@2
+
+# The same for a sort by another key, which does not rely on the order of its input.
+query TT
+EXPLAIN SELECT a + b AS k, b % 3 AS m FROM ordered_one WHERE c = a + b ORDER BY m;
+----
+logical_plan
+01)Sort: m ASC NULLS LAST
+02)--Projection: ordered_one.a + ordered_one.b AS k, ordered_one.b % Int64(3) AS m
+03)----Filter: ordered_one.c = ordered_one.a + ordered_one.b
+04)------TableScan: ordered_one projection=[c, a, b], partial_filters=[ordered_one.c = ordered_one.a + ordered_one.b]
+physical_plan
+01)SortPreservingMergeExec: [m@1 ASC NULLS LAST]
+02)--SortExec: expr=[m@1 ASC NULLS LAST], preserve_partitioning=[true]
+03)----ProjectionExec: expr=[a@1 + b@2 as k, b@2 % 3 as m]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+05)--------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/1.parquet]]}, projection=[c, a, b], output_ordering=[c@0 ASC NULLS LAST], file_type=parquet, predicate=c@0 = a@1 + b@2
+
+# An ordered limit does rely on it.
+query TT
+EXPLAIN SELECT a + b AS k FROM ordered_one WHERE c = a + b ORDER BY k LIMIT 2;
+----
+logical_plan
+01)Sort: k ASC NULLS LAST, fetch=2
+02)--Projection: ordered_one.a + ordered_one.b AS k
+03)----Filter: ordered_one.c = ordered_one.a + ordered_one.b
+04)------TableScan: ordered_one projection=[c, a, b], partial_filters=[ordered_one.c = ordered_one.a + ordered_one.b]
+physical_plan
+01)SortPreservingMergeExec: [k@0 ASC NULLS LAST], fetch=2
+02)--ProjectionExec: expr=[a@1 + b@2 as k]
+03)----RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/1.parquet]]}, projection=[c, a, b], output_ordering=[c@0 ASC NULLS LAST], file_type=parquet, predicate=c@0 = a@1 + b@2
+
+# The same for a leaf split. Only the default logical rewrite extracts leaves earlier.
+statement ok
+SET datafusion.optimizer.enable_leaf_expression_pushdown = false;
+
+query TT
+EXPLAIN SELECT s['v'] + 1 AS l, a + b AS k FROM ordered_one WHERE c = a + b;
+----
+logical_plan
+01)Projection: get_field(ordered_one.s, Utf8("v")) + Int64(1) AS l, ordered_one.a + ordered_one.b AS k
+02)--Filter: ordered_one.c = ordered_one.a + ordered_one.b
+03)----TableScan: ordered_one projection=[c, a, b, s], partial_filters=[ordered_one.c = ordered_one.a + ordered_one.b]
+physical_plan
+01)ProjectionExec: expr=[__datafusion_leaf_0@3 + 1 as l, a@1 + b@2 as k]
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/projection_pushdown/ordered/1.parquet]]}, projection=[c, a, b, get_field(s@3, v) as __datafusion_leaf_0], output_ordering=[c@0 ASC NULLS LAST], file_type=parquet, predicate=c@0 = a@1 + b@2
+
+statement ok
+RESET datafusion.optimizer.enable_leaf_expression_pushdown;
+
 statement ok
 DROP TABLE ordered;
 
