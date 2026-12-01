@@ -542,84 +542,14 @@ fn try_split_projection(
 
     let leaves = collect_leaf_exprs(projection.expr())?;
 
-    // Pass through only the child columns the outer expressions still need. A
-    // column used *only* inside an extracted leaf must be dropped, otherwise the
-    // source keeps reading it: for `s['a'] + 1` that would read the whole struct
-    // alongside the extracted field, which is worse than not splitting at all.
-    let mut passthrough_indices = collect_outer_columns(projection.expr(), &leaves)?;
-    let Some(split) =
-        split_passing_through(projection, repartition, &leaves, &passthrough_indices)?
-    else {
-        return Ok(None);
-    };
-    if keeps_orderings(plan, &split)? {
-        return Ok(Some(split));
-    }
-
-    // An ordering of the output can depend on a column that no expression reads:
-    // `c = a + b` with input sorted by `c` sorts `a + b`. An ancestor may rely on
-    // it, so also pass through the columns that the input is sorted by. This can
-    // keep a column of an ordering that nobody needs, but it still prunes the rest.
-    let minimal_len = passthrough_indices.len();
-    for ordering in repartition
-        .input()
-        .equivalence_properties()
-        .oeq_class()
-        .iter()
-    {
-        for sort_expr in ordering.iter() {
-            passthrough_indices.extend(
-                collect_columns(&sort_expr.expr)
-                    .iter()
-                    .map(|column| column.index()),
-            );
-        }
-    }
-    passthrough_indices.sort_unstable();
-    passthrough_indices.dedup();
-    if passthrough_indices.len() == minimal_len {
-        return Ok(None);
-    }
-    let split =
-        split_passing_through(projection, repartition, &leaves, &passthrough_indices)?;
-    Ok(match split {
-        Some(split) if keeps_orderings(plan, &split)? => Some(split),
-        _ => None,
-    })
-}
-
-/// Splits `projection` so that the lower part outputs `leaves` and the child
-/// columns at `passthrough_indices`, or returns `None` if that does not help.
-fn split_passing_through(
-    projection: &ProjectionExec,
-    repartition: &RepartitionExec,
-    leaves: &[Arc<dyn PhysicalExpr>],
-    passthrough_indices: &[usize],
-) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let child = repartition.input();
-    let child_schema = child.schema();
+    let passthrough_indices = choose_passthrough(plan, projection, child, &leaves)?;
     // The lower projection would extract nothing and prune nothing. The result
     // would be the same plan with an identity projection added.
-    if leaves.is_empty() && passthrough_indices.len() == child_schema.fields().len() {
+    if leaves.is_empty() && passthrough_indices.len() == child.schema().fields().len() {
         return Ok(None);
     }
-    let mut lower_exprs = passthrough_indices
-        .iter()
-        .map(|&idx| {
-            let field = child_schema.field(idx);
-            ProjectionExpr {
-                expr: Arc::new(Column::new(field.name(), idx)),
-                alias: field.name().to_string(),
-            }
-        })
-        .collect::<Vec<_>>();
-    for (index, leaf) in leaves.iter().enumerate() {
-        lower_exprs.push(ProjectionExpr {
-            expr: Arc::clone(leaf),
-            alias: leaf_column_name(index),
-        });
-    }
-    let lower_projection = ProjectionExec::try_new(lower_exprs, Arc::clone(child))?;
+    let lower_projection = lower_projection(child, &leaves, &passthrough_indices)?;
 
     // A child that declines the lower projection would leave it in the plan,
     // where it helps nobody.
@@ -641,6 +571,86 @@ fn split_passing_through(
         return Ok(None);
     }
 
+    let split =
+        rebuild_split(projection, &leaves, &passthrough_indices, child, new_child)?;
+    // The columns were chosen before the lower projection moved, and the operator
+    // that absorbs it recomputes its own properties.
+    Ok(keeps_orderings(plan, &split)?.then_some(split))
+}
+
+/// Returns the sorted indices of the `child` columns that a split passes through.
+fn choose_passthrough(
+    plan: &Arc<dyn ExecutionPlan>,
+    projection: &ProjectionExec,
+    child: &Arc<dyn ExecutionPlan>,
+    leaves: &[Arc<dyn PhysicalExpr>],
+) -> Result<Vec<usize>> {
+    // Pass through only the child columns the outer expressions still need. A
+    // column used *only* inside an extracted leaf must be dropped, otherwise the
+    // source keeps reading it: for `s['a'] + 1` that would read the whole struct
+    // alongside the extracted field, which is worse than not splitting at all.
+    let mut indices = collect_outer_columns(projection.expr(), leaves)?;
+    let lower_projection = Arc::new(lower_projection(child, leaves, &indices)?);
+    let split = rebuild_split(projection, leaves, &indices, child, lower_projection)?;
+    if keeps_orderings(plan, &split)? {
+        return Ok(indices);
+    }
+
+    // An ordering of the output can depend on a column that no expression reads:
+    // `c = a + b` with input sorted by `c` sorts `a + b`. An ancestor may rely on
+    // it, so also pass through the columns that the input is sorted by. This can
+    // keep a column of an ordering that nobody needs, but it still prunes the rest.
+    for ordering in child.equivalence_properties().oeq_class().iter() {
+        for sort_expr in ordering.iter() {
+            indices.extend(
+                collect_columns(&sort_expr.expr)
+                    .iter()
+                    .map(|column| column.index()),
+            );
+        }
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    Ok(indices)
+}
+
+/// Returns the lower part of a split, which outputs the `child` columns at
+/// `passthrough_indices` and then `leaves`.
+fn lower_projection(
+    child: &Arc<dyn ExecutionPlan>,
+    leaves: &[Arc<dyn PhysicalExpr>],
+    passthrough_indices: &[usize],
+) -> Result<ProjectionExec> {
+    let child_schema = child.schema();
+    let mut lower_exprs = passthrough_indices
+        .iter()
+        .map(|&idx| {
+            let field = child_schema.field(idx);
+            ProjectionExpr {
+                expr: Arc::new(Column::new(field.name(), idx)),
+                alias: field.name().to_string(),
+            }
+        })
+        .collect::<Vec<_>>();
+    for (index, leaf) in leaves.iter().enumerate() {
+        lower_exprs.push(ProjectionExpr {
+            expr: Arc::clone(leaf),
+            alias: leaf_column_name(index),
+        });
+    }
+    ProjectionExec::try_new(lower_exprs, Arc::clone(child))
+}
+
+/// Returns `projection` over its repartition of `new_child`, which outputs what
+/// [`lower_projection`] of `child` does.
+fn rebuild_split(
+    projection: &ProjectionExec,
+    leaves: &[Arc<dyn PhysicalExpr>],
+    passthrough_indices: &[usize],
+    child: &Arc<dyn ExecutionPlan>,
+    new_child: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let child_schema = child.schema();
     let new_exprs = projection
         .expr()
         .iter()
@@ -665,13 +675,11 @@ fn split_passing_through(
     )?;
     // `try_new` would derive the output schema from the expressions alone and
     // drop the metadata the planner set, which `schema_check` then rejects.
-    Ok(Some(Arc::new(
-        ProjectionExec::try_new_with_schema_metadata(
-            new_exprs,
-            new_repartition,
-            projection.schema().as_ref(),
-        )?,
-    )))
+    Ok(Arc::new(ProjectionExec::try_new_with_schema_metadata(
+        new_exprs,
+        new_repartition,
+        projection.schema().as_ref(),
+    )?))
 }
 
 /// Returns true if `new_plan` satisfies every output ordering of `old_plan`.
