@@ -3122,6 +3122,32 @@ physical_plan
 05)--------SortExec: expr=[url@0 ASC NULLS LAST], preserve_partitioning=[true]
 06)----------DataSourceExec: partitions=4, partition_sizes=[2, 1, 1, 1]
 
+# Nothing above the sort reads a column. Every row must still cross the repartition.
+query TT
+EXPLAIN SELECT random() >= 0 AS b FROM (SELECT url FROM window_url ORDER BY url LIMIT 7);
+----
+logical_plan
+01)Projection: random() >= Float64(0) AS b
+02)--Sort: window_url.url ASC NULLS LAST, fetch=7
+03)----TableScan: window_url projection=[url]
+physical_plan
+01)ProjectionExec: expr=[random() >= 0 as b]
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+03)----SortPreservingMergeExec: [url@0 ASC NULLS LAST], fetch=7
+04)------SortExec: TopK(fetch=7), expr=[url@0 ASC NULLS LAST], preserve_partitioning=[true]
+05)--------DataSourceExec: partitions=4, partition_sizes=[2, 1, 1, 1]
+
+query B
+SELECT random() >= 0 AS b FROM (SELECT url FROM window_url ORDER BY url LIMIT 7);
+----
+true
+true
+true
+true
+true
+true
+true
+
 statement ok
 DROP TABLE window_url;
 
