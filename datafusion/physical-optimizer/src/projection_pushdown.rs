@@ -76,9 +76,10 @@ impl PhysicalOptimizerRule for ProjectionPushdown {
         // narrows and holds a computed one. `RepartitionExec` declines both, it
         // is not removable because it renames, and nothing else moved.
         let plan = plan.transform_down(remove_unnecessary_projections).data()?;
-        // The rule also runs after `OutputRequirementExec` is removed, where nothing
-        // declares the ordering of the query, so the ordering of the root matters.
-        split_projections(plan, true)
+        // Before `OutputRequirementExec` is removed, it declares the ordering of the
+        // query. After, an operator that needs a global ordering, such as a sort or a
+        // merge, declares it, because the round robin repartition loses it.
+        split_projections(plan, false)
     }
 
     fn name(&self) -> &str {
