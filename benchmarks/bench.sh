@@ -1447,9 +1447,16 @@ run_h2o_join() {
     h2o_runner "$1" "$2" "join"
 }
 
-# Runners for h2o join benchmark
+# Runs the h2o window benchmark
 run_h2o_window() {
-    h2o_runner "$1" "$2" "window"
+    SIZE=$(echo "${1:-SMALL}" | tr '[:upper:]' '[:lower:]')
+    FORMAT=$(echo "${2:-CSV}" | tr '[:upper:]' '[:lower:]')
+    RESULTS_FILE="${RESULTS_DIR}/h2o_window.json"
+    echo "RESULTS_FILE: ${RESULTS_FILE}"
+    echo "Running h2o window benchmark..."
+    # dfbench ran h2o window 3 times. Keep that default so the port does not change the measurement.
+    ITERATIONS="${ITERATIONS:-3}" run_benchmark_runner h2o --subgroup window --size "${SIZE}" \
+      --format "${FORMAT}" -o "${RESULTS_FILE}"
 }
 
 # Runs the h2o window_sorted subgroup: window Top-N over an input that declares

@@ -919,12 +919,12 @@ dataset size configuration, change the command similar to the previous example.
 ./bench.sh run h2o_small_window
 ```
 
-To run a specific query with a specific window data paths, the data paths are including 4 table files (the same as h2o-join dataset)
+The benchmark runs through `benchmark_runner`. It reads the largest table of the h2o join dataset.
 
 For example, to run query 1 with the small data generated above:
 
 ```bash
-cargo run --release --bin dfbench -- h2o --join-paths ./benchmarks/data/h2o/J1_1e7_NA_0.csv,./benchmarks/data/h2o/J1_1e7_1e1_0.csv,./benchmarks/data/h2o/J1_1e7_1e4_0.csv,./benchmarks/data/h2o/J1_1e7_1e7_NA.csv --queries-path ./benchmarks/queries/h2o/window.sql --query 1
+cargo run --release --bin benchmark_runner -- h2o --subgroup window --size small --format csv --query 1
 ```
 
 # Micro-Benchmarks
