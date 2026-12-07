@@ -11,7 +11,7 @@
 //!
 //! ```text
 //!   plan ranges ─────►┌───────────┐──► fetches to start
-//!                     │ Scheduler │
+//!   decoder requests ►│ Scheduler │
 //!   landed, released ►└───────────┘──► memory reservation
 //! ```
 //!
@@ -36,6 +36,8 @@
 //!
 //! | Case | Rule |
 //! |---|---|
+//! | The decoder asks for ranges | [`Scheduler::fetch_required`]: read-ahead starts first, so that the next part holds them. The ranges that no fetch holds are fetched now, even if the window is full |
+//! | The first request, of a plan larger than the window | The request is a fetch of its own. Read-ahead starts after it |
 //!
 //! | Row group | Fetches | In the window |
 //! |---|---|---|
@@ -47,13 +49,18 @@
 //! The charge is the bytes of the fetches in flight plus the bytes of the
 //! allocations that the decoder still holds, gaps included. Read-ahead never
 //! starts a fetch that takes the charge above the window. The charge exceeds
-//! the window.
+//! the window in one case only: the decoder asks for pages of its next batch
+//! and they do not fit in the free window. This happens when the pages that
+//! one batch reads are larger than the window: one page of each column, and
+//! the dictionary pages of the row group.
 //!
 //! An allocation is free only when the decoder has released every slice of
 //! it. Two rules keep one long-lived slice from holding a large allocation:
 //!
 //! * Each planned range of a fetch is pushed as its own slice. The gaps
-//!   between them are not pushed.
+//!   between them are not pushed. The exception is a fetch that stays until
+//!   its row group ends: it also pushes the planned ranges in its gaps (see
+//!   [`gap_units`]).
 //! * The decoder holds a dictionary page until its row group ends. If a row
 //!   group is fetched in parts, the caller pushes a copy of a dictionary
 //!   page that shares a fetch with data pages (see [`Push::copy`]). Then the
@@ -217,6 +224,9 @@ pub(crate) struct Fetch {
     pub(crate) id: u64,
     pub(crate) range: Range<u64>,
     pub(crate) row_group: usize,
+    /// The decoder asked for bytes of this fetch, so it is pushed even if
+    /// its row group is no longer live.
+    pub(crate) required: bool,
     /// The slices to push, sorted and disjoint.
     pub(crate) pushes: Vec<Push>,
     /// The decoder holds a slice of this fetch until its row group ends: an
@@ -250,6 +260,60 @@ impl Fetch {
             .iter()
             .any(|push| push.range.start <= range.start && range.end <= push.range.end)
     }
+
+    /// Whether `range` is in a gap of the fetch: inside its range, and
+    /// outside its pushes.
+    fn has_in_gap(&self, range: &Range<u64>) -> bool {
+        self.range.start <= range.start
+            && range.end <= self.range.end
+            && self.pushes.iter().all(|push| {
+                push.range.end <= range.start || range.end <= push.range.start
+            })
+    }
+}
+
+/// Add the units of `rest` that lie in a gap of a pinned fetch of
+/// `fetches` to the pushes of that fetch, and return them.
+///
+/// A fetch reads through the gaps between its units, and a gap can hold
+/// planned units that are later in the plan: for example the data pages of a
+/// column chunk, between its dictionary page and the dictionary page of the
+/// next column. The fetch has their bytes. If it does not push them, a later
+/// part fetches each of them again, with a request for each gap.
+///
+/// The decoder holds a fetch until it has released every slice of it, so a
+/// later unit would hold a fetch that is free sooner without it. A
+/// [`Fetch::pinned`] fetch stays until the row group ends in any case.
+///
+/// The fetch keeps its range, so its charge does not change. It stays
+/// pinned: its dictionary pages are still more than half of it.
+fn gap_units<'a>(
+    fetches: &mut [Fetch],
+    rest: impl Iterator<Item = &'a Unit>,
+) -> Vec<Unit> {
+    if !fetches.iter().any(|fetch| fetch.pinned) {
+        return vec![];
+    }
+    let mut taken = vec![];
+    for unit in rest {
+        let Some(fetch) = fetches.iter_mut().find(|fetch| {
+            fetch.pinned
+                && fetch.row_group == unit.row_group
+                && fetch.has_in_gap(&unit.range)
+        }) else {
+            continue;
+        };
+        let idx = fetch
+            .pushes
+            .partition_point(|push| push.range.start < unit.range.start);
+        let push = Push {
+            range: unit.range.clone(),
+            copy: None,
+        };
+        fetch.pushes.insert(idx, push);
+        taken.push(unit.clone());
+    }
+    taken
 }
 
 /// An allocation that the decoder holds slices of.
@@ -350,6 +414,16 @@ pub(crate) fn to_usize(bytes: u64) -> usize {
     usize::try_from(bytes).unwrap_or(usize::MAX)
 }
 
+/// What [`Scheduler::fetch_required`] returns.
+pub(crate) struct Required {
+    /// The fetches to start.
+    pub(crate) fetches: Vec<Fetch>,
+    /// The ids of the fetches to wait for: the [`Fetch::required`] ones of
+    /// `fetches`, and the fetches in flight that contain the other requested
+    /// ranges.
+    pub(crate) wait: Vec<u64>,
+}
+
 /// The read-ahead policy for one file scan. See the [module docs](self).
 pub(crate) struct Scheduler {
     window: u64,
@@ -370,6 +444,10 @@ pub(crate) struct Scheduler {
     /// The `(start, end)` of the dictionary-page units of the row groups in
     /// `pulled`, to know a requested dictionary page.
     dictionaries: HashSet<(u64, u64)>,
+    /// The row groups pulled from a plan so far.
+    pulled: HashSet<usize>,
+    /// No fetch has been made yet.
+    first_fetch: bool,
     memory: ReadAheadMemory,
 }
 
@@ -395,6 +473,8 @@ impl Scheduler {
             next_id: 0,
             row_group_starts,
             dictionaries: HashSet::new(),
+            pulled: HashSet::new(),
+            first_fetch: true,
             memory,
         }
     }
@@ -441,6 +521,16 @@ impl Scheduler {
         self.covered.retain(|_, row_group, _| live(row_group));
     }
 
+    /// The row group that contains byte `offset`.
+    fn row_group_of(&self, offset: u64) -> usize {
+        let idx = self
+            .row_group_starts
+            .partition_point(|&(start, _)| start <= offset);
+        self.row_group_starts
+            .get(idx.saturating_sub(1))
+            .map_or(0, |&(_, row_group)| row_group)
+    }
+
     /// Pull the next row group from the plan into `planned`. `false` at the
     /// end of the plan.
     fn pull_row_group(&mut self) -> bool {
@@ -456,6 +546,7 @@ impl Scheduler {
             }
             ranges.push(next);
         }
+        self.pulled.insert(row_group);
         let units = units_of(ranges, &self.leaves);
         self.dictionaries.extend(
             units
@@ -474,6 +565,23 @@ impl Scheduler {
             bytes,
         });
         true
+    }
+
+    /// Whether the rest of the plan fits in the window. Pulls at most a
+    /// window of plan.
+    fn plan_fits(&mut self) -> bool {
+        let mut bytes = 0u64;
+        let mut idx = 0;
+        loop {
+            if idx == self.planned.len() && !self.pull_row_group() {
+                return true;
+            }
+            bytes = bytes.saturating_add(self.planned[idx].bytes);
+            if bytes > self.window {
+                return false;
+            }
+            idx += 1;
+        }
     }
 
     /// Whether read-ahead leaves `unit` to the decoder's requests.
@@ -528,6 +636,28 @@ impl Scheduler {
         }
     }
 
+    /// Remove `units` from the plan, wherever they are in it, and cover
+    /// them: a fetch pushes them.
+    fn taken_from_gaps(&mut self, units: &[Unit]) {
+        if units.is_empty() {
+            return;
+        }
+        let starts: HashSet<u64> = units.iter().map(|unit| unit.range.start).collect();
+        for planned in &mut self.planned {
+            planned.units.retain(|unit| {
+                let taken = starts.contains(&unit.range.start);
+                if taken {
+                    planned.bytes -= unit.len();
+                }
+                !taken
+            });
+        }
+        for unit in units {
+            self.covered
+                .insert(&unit.range, unit.row_group, unit.column);
+        }
+    }
+
     /// The fetches of `units`: one for each run of units of one row group
     /// that are at most [`gap_limit`] apart and span at most [`MAX_PART`]
     /// bytes. The fetches have no id yet.
@@ -543,6 +673,7 @@ impl Scheduler {
     fn fetches_of(
         &self,
         units: &[Unit],
+        required: bool,
         release_early: bool,
         gap_limit: u64,
     ) -> Vec<Fetch> {
@@ -567,6 +698,7 @@ impl Scheduler {
                 id: 0,
                 range: unit.range.clone(),
                 row_group: unit.row_group,
+                required,
                 pushes: vec![push],
                 pinned: false,
                 part: 0,
@@ -606,7 +738,7 @@ impl Scheduler {
     fn part(&self, units: &[Unit], free: u64, limit: u64) -> (usize, Vec<Fetch>) {
         let gap_limit = gap_limit(self.window);
         let charge = |len: usize| -> (u64, Vec<Fetch>) {
-            let fetches = self.fetches_of(&units[..len], true, gap_limit);
+            let fetches = self.fetches_of(&units[..len], false, true, gap_limit);
             (fetches.iter().map(Fetch::charge).sum(), fetches)
         };
         // The charge does not decrease with the length of the prefix.
@@ -641,7 +773,12 @@ impl Scheduler {
 
     /// The read-ahead parts that have a fetch in flight.
     fn parts_in_flight(&self) -> usize {
-        let parts: HashSet<u64> = self.in_flight.iter().map(|fetch| fetch.part).collect();
+        let parts: HashSet<u64> = self
+            .in_flight
+            .iter()
+            .filter(|fetch| !fetch.required)
+            .map(|fetch| fetch.part)
+            .collect();
         parts.len()
     }
 
@@ -683,6 +820,9 @@ impl Scheduler {
         mut keep: impl FnMut(usize) -> bool,
     ) -> Vec<Fetch> {
         let mut started = vec![];
+        if self.first_fetch {
+            return started;
+        }
         // A part needs a fetch for each column, which can be more than
         // `MAX_FETCHES_IN_FLIGHT`. Two parts in flight keep the decoder
         // supplied, so the limit does not apply to the second one.
@@ -709,23 +849,25 @@ impl Scheduler {
             // dictionary pages are, so they need no copies. Split a row
             // group into parts only if it does not fit: each part costs a
             // GET for each column it reads.
-            let rest = self.fetches_of(&units, false, gap_limit(self.window));
+            let rest = self.fetches_of(&units, false, false, gap_limit(self.window));
             let rest_bytes: u64 = rest.iter().map(Fetch::charge).sum();
             // The same check, with the gaps.
             if free < target.min(rest_bytes) {
                 break;
             }
-            let (len, fetches) = if rest_bytes <= free {
+            let (len, mut fetches) = if rest_bytes <= free {
                 (units.len(), rest)
             } else {
                 self.part(&units, free, free.min(target))
             };
-            let units = &units[..len];
+            let (units, later) = units.split_at(len);
+            let in_gaps = gap_units(&mut fetches, later.iter());
             let bytes: u64 = fetches.iter().map(Fetch::charge).sum();
             if units.is_empty() || !self.memory.try_reserve_speculative(bytes) {
                 break;
             }
             self.taken(units);
+            self.taken_from_gaps(&in_gaps);
             for unit in units {
                 self.covered
                     .insert(&unit.range, unit.row_group, unit.column);
@@ -737,6 +879,113 @@ impl Scheduler {
             }
         }
         started
+    }
+
+    /// The fetches to start for a request of the decoder, and the fetches to
+    /// wait for. The fetches of the ranges that no fetch in flight holds
+    /// ([`Fetch::required`]) start even if the window is full: the decoder
+    /// cannot continue without them. Read-ahead fetches start with them, see
+    /// [`Self::start_fetches`].
+    ///
+    /// Read-ahead goes first: if the window has room, the next part holds
+    /// `needed`, in one fetch for each column and not one for each page. The
+    /// exception is the first fetch of a plan larger than the window. It is
+    /// the request alone, for time to first batch: a part takes longer to
+    /// land. Read-ahead starts after it, so that the window is not idle for
+    /// its round trip.
+    pub(crate) fn fetch_required(
+        &mut self,
+        needed: Vec<Range<u64>>,
+        mut keep: impl FnMut(usize) -> bool,
+    ) -> Required {
+        let alone = self.first_fetch && !self.plan_fits();
+        self.first_fetch = false;
+        let mut fetches = vec![];
+        if !alone {
+            fetches = self.start_fetches(&mut keep);
+        }
+        let mut required = self.fetch_requested(needed);
+        fetches.append(&mut required.fetches);
+        if alone {
+            fetches.extend(self.start_fetches(keep));
+        }
+        required.fetches = fetches;
+        required
+    }
+
+    /// The fetches of the ranges in `needed` that no fetch in flight holds,
+    /// and the fetches to wait for.
+    fn fetch_requested(&mut self, needed: Vec<Range<u64>>) -> Required {
+        let mut wait = vec![];
+        let mut missing = vec![];
+        for range in needed {
+            match self.in_flight.iter().find(|f| f.contains(&range)) {
+                Some(fetch) => wait.push(fetch.id),
+                None => missing.push(range),
+            }
+        }
+        missing.sort_by_key(|range| range.start);
+        let missing: Vec<Unit> = missing
+            .into_iter()
+            .map(|range| Unit {
+                row_group: self.row_group_of(range.start),
+                range,
+                column: None,
+                dictionary: false,
+            })
+            .collect();
+        // Pull the plan through the requested row groups to learn their
+        // dictionary pages.
+        for unit in &missing {
+            while !self.pulled.contains(&unit.row_group) && self.pull_row_group() {}
+        }
+        let mut fetches = vec![];
+        // The fetches of a row group of at most one part need no copies of
+        // its dictionary pages: they are released when it ends, as its
+        // dictionary pages are. `start_fetches` uses the free window instead.
+        let target = target_part(self.window.saturating_sub(self.pinned()));
+        let is_small = |row_group: usize| {
+            self.planned
+                .iter()
+                .find(|planned| planned.row_group == row_group)
+                .is_some_and(|planned| planned.bytes <= target)
+        };
+        let (small, large): (Vec<Unit>, Vec<Unit>) = missing
+            .into_iter()
+            .partition(|unit| is_small(unit.row_group));
+        let fetches_of = |gap_limit: u64| {
+            let mut required = self.fetches_of(&small, true, false, gap_limit);
+            required.extend(self.fetches_of(&large, true, true, gap_limit));
+            required
+        };
+        let mut required = fetches_of(gap_limit(self.window));
+        let free = self.window.saturating_sub(self.charged());
+        let mut in_gaps = vec![];
+        if required.iter().map(Fetch::charge).sum::<u64>() > free {
+            // The window has no room for the gaps.
+            required = fetches_of(0);
+        } else {
+            let planned = self.planned.iter().flat_map(|planned| &planned.units);
+            in_gaps = gap_units(&mut required, planned.filter(|unit| !self.skips(unit)));
+        }
+        let from_gaps: HashSet<u64> =
+            in_gaps.iter().map(|unit| unit.range.start).collect();
+        self.taken_from_gaps(&in_gaps);
+        for fetch in required {
+            self.memory.reserve_required(fetch.charge());
+            // The units from the gaps are covered with their columns.
+            for push in &fetch.pushes {
+                if !from_gaps.contains(&push.range.start) {
+                    self.covered.insert(&push.range, fetch.row_group, None);
+                }
+            }
+            let fetch = self.start(fetch);
+            wait.push(fetch.id);
+            fetches.push(fetch);
+        }
+        wait.sort_unstable();
+        wait.dedup();
+        Required { fetches, wait }
     }
 
     /// The fetch `id` finished. With `hold`, the caller pushed its data into
@@ -895,13 +1144,14 @@ mod tests {
             leaves: Leaves,
         ) -> (Scheduler, Arc<dyn MemoryPool>) {
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 40));
-            let scheduler = Scheduler::new(
+            let mut scheduler = Scheduler::new(
                 window,
                 Box::new(self.plan.clone().into_iter()),
                 self.starts.clone(),
                 leaves,
                 ReadAheadMemory::new(Some(Arc::clone(&pool)), 0),
             );
+            scheduler.first_fetch = false;
             (scheduler, pool)
         }
     }
@@ -1024,6 +1274,131 @@ mod tests {
         assert_eq!(pool.reserved() as u64, window);
     }
 
+    /// A fetch reads through a gap of at most `gap_limit` bytes. The gap is
+    /// charged and it is not pushed.
+    #[test]
+    fn gap_is_charged_and_not_pushed() {
+        let read = column(0, 10 * KIB);
+        let gap = |bytes| Column {
+            dictionary: 0,
+            page: bytes / 2,
+            read: false,
+        };
+        assert_eq!(gap_limit(MIB), 64 * KIB);
+
+        let file = file(1, 2, &[read, gap(64 * KIB), read]);
+        let (mut scheduler, pool) = file.scheduler(MIB, Leaves::default());
+        let fetches = scheduler.start_fetches(|_| true);
+        assert_eq!(ranges(&fetches), vec![0..104 * KIB]);
+        let pages = vec![
+            file.page(0, 0, 0),
+            file.page(0, 0, 1),
+            file.page(0, 2, 0),
+            file.page(0, 2, 1),
+        ];
+        assert_eq!(pushes(&fetches[0]), (pages, vec![]));
+        assert_eq!(pool.reserved() as u64, 104 * KIB);
+
+        let file = file_with_gap(read, gap(66 * KIB));
+        let (mut scheduler, pool) = file.scheduler(MIB, Leaves::default());
+        let fetches = scheduler.start_fetches(|_| true);
+        assert_eq!(ranges(&fetches), vec![0..20 * KIB, 86 * KIB..106 * KIB]);
+        assert_eq!(pool.reserved() as u64, 40 * KIB);
+    }
+
+    fn file_with_gap(read: Column, gap: Column) -> File {
+        file(1, 2, &[read, gap, read])
+    }
+
+    /// A pinned fetch pushes the planned units in its gaps: a later part
+    /// does not fetch them again. Another fetch does not push them.
+    #[test]
+    fn pinned_fetch_pushes_the_planned_units_in_its_gaps() {
+        // Each column chunk is 120 KiB: a dictionary page and two pages.
+        let file = file(1, 2, &[column(100 * KIB, 10 * KIB); 8]);
+        let window = 768 * KIB;
+        assert_eq!(gap_limit(window), 64 * KIB);
+        assert_eq!(target_part(window), 256 * KIB);
+        // The dictionary page and the first page of columns 0 and 1, and
+        // between them the second page of column 0, which is later in the
+        // plan.
+        let pages = vec![
+            file.dictionary(0, 0),
+            file.page(0, 0, 0),
+            file.page(0, 0, 1),
+            file.dictionary(0, 1),
+            file.page(0, 1, 0),
+        ];
+
+        // The row group does not fit in the window. The dictionary pages
+        // are most of the first part, so its fetch has no copies and stays
+        // until the row group ends.
+        let (mut scheduler, pool) = file.scheduler(window, Leaves::default());
+        let fetches = scheduler.start_fetches(|_| true);
+        assert_eq!(ranges(&fetches[..1]), vec![0..230 * KIB]);
+        assert_eq!(pushes(&fetches[0]), (pages.clone(), vec![]));
+        // No later fetch reads the second page of column 0 again.
+        assert_eq!(fetches[1].range.start, 240 * KIB);
+        let charged: u64 = fetches.iter().map(Fetch::charge).sum();
+        assert_eq!(pool.reserved() as u64, charged);
+
+        // The fetch of the first request does the same. Read-ahead starts
+        // after it.
+        let (mut scheduler, pool) = file.scheduler(window, Leaves::default());
+        scheduler.first_fetch = true;
+        let needed = vec![
+            pages[0].clone(),
+            pages[1].clone(),
+            pages[3].clone(),
+            pages[4].clone(),
+        ];
+        let required = scheduler.fetch_required(needed, |_| true);
+        assert_eq!(ranges(&required.fetches[..1]), vec![0..230 * KIB]);
+        assert!(required.fetches[0].required);
+        assert_eq!(pushes(&required.fetches[0]), (pages, vec![]));
+        assert_eq!(required.fetches[1].range.start, 240 * KIB);
+        let charged: u64 = required.fetches.iter().map(Fetch::charge).sum();
+        assert_eq!(pool.reserved() as u64, charged);
+
+        // Without dictionary pages the fetch is free when the decoder has
+        // read its pages, so it does not push the last page of column 0.
+        let file = file_without_dictionaries();
+        let page = |column, page| file.page(0, column, page);
+        let (mut scheduler, _pool) = file.scheduler(64 * KIB, Leaves::default());
+        let fetches = scheduler.start_fetches(|_| true);
+        assert_eq!(ranges(&fetches), vec![0..60 * KIB]);
+        let pages = vec![page(0, 0), page(0, 1), page(0, 2), page(1, 0), page(1, 1)];
+        assert_eq!(pushes(&fetches[0]), (pages, vec![]));
+    }
+
+    /// The first request of a plan larger than the window is a fetch of
+    /// its own. Read-ahead starts after it, where it ends.
+    #[test]
+    fn read_ahead_starts_after_the_first_request() {
+        let file = file(1, 40, &[column(0, 10 * KIB)]);
+        let window = 192 * KIB;
+        let (mut scheduler, _pool) = file.scheduler(window, Leaves::default());
+        scheduler.first_fetch = true;
+        assert_eq!(scheduler.start_fetches(|_| true), vec![]);
+
+        let needed = file.page(0, 0, 0);
+        let required = scheduler.fetch_required(vec![needed.clone()], |_| true);
+        let fetches = &required.fetches;
+        assert_eq!(fetches[0].range, needed);
+        assert!(fetches[0].required);
+        assert_eq!(required.wait, vec![fetches[0].id]);
+        assert!(fetches.len() > 1);
+        for pair in fetches.windows(2) {
+            assert!(!pair[1].required);
+            assert_eq!(pair[1].range.start, pair[0].range.end);
+        }
+    }
+
+    /// Column 0 is at 0..40 KiB and column 1 at 40..80 KiB.
+    fn file_without_dictionaries() -> File {
+        file(1, 4, &[column(0, 10 * KIB), column(0, 10 * KIB)])
+    }
+
     /// A fetch is at most `MAX_PART` bytes, so a large row group that fits
     /// in the window is fetched on several connections.
     #[test]
@@ -1035,6 +1410,59 @@ mod tests {
             ranges(&fetches),
             vec![0..8 * MIB, 8 * MIB..16 * MIB, 16 * MIB..20 * MIB]
         );
+    }
+
+    /// The documented case in which the charge exceeds the window: the
+    /// pages that one batch reads do not fit. Read-ahead does not fetch
+    /// them. They are fetched when the decoder asks for them.
+    #[test]
+    fn pages_larger_than_the_window_are_fetched_on_request() {
+        let file = file(1, 4, &[column(0, 300 * KIB)]);
+        let window = 256 * KIB;
+        let (mut scheduler, pool) = file.scheduler(window, Leaves::default());
+        assert_eq!(scheduler.start_fetches(|_| true), vec![]);
+        for page in 0..4 {
+            let needed = file.page(0, 0, page);
+            let required = scheduler.fetch_required(vec![needed.clone()], |_| true);
+            assert_eq!(ranges(&required.fetches), vec![needed]);
+            assert_eq!(required.wait, vec![required.fetches[0].id]);
+            // One page is held or in flight, and nothing else.
+            assert_eq!(pool.reserved() as u64, 300 * KIB);
+            assert_eq!(scheduler.start_fetches(|_| true), vec![]);
+            land_all(&mut scheduler);
+            scheduler.release(|_| true);
+            scheduler.sync_memory();
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
+
+    /// A requested range that a fetch in flight pushes waits for that
+    /// fetch. Other requested ranges are fetched, also if the pool is full.
+    #[test]
+    fn required_ranges_reuse_fetches_in_flight() {
+        let file = file(2, 10, &[column(0, 10 * KIB)]);
+        let (mut scheduler, _pool) = file.scheduler(100 * KIB, Leaves::default());
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(100 * KIB as usize));
+        scheduler.set_memory(ReadAheadMemory::new(Some(Arc::clone(&pool)), 0));
+        let fetches = scheduler.start_fetches(|_| true);
+        assert_eq!(ranges(&fetches), vec![0..100 * KIB]);
+
+        let in_flight = file.page(0, 0, 3);
+        let missing = file.page(1, 0, 0);
+        let required =
+            scheduler.fetch_required(vec![in_flight, missing.clone()], |_| true);
+        assert_eq!(ranges(&required.fetches), vec![missing]);
+        assert!(required.fetches[0].required);
+        assert_eq!(required.wait, vec![fetches[0].id, required.fetches[0].id]);
+        // The pool has no room, and the requested bytes are reserved.
+        assert_eq!(pool.reserved() as u64, 110 * KIB);
+        // Read-ahead does not fetch the requested page again.
+        land_all(&mut scheduler);
+        scheduler.release(|_| true);
+        scheduler.sync_memory();
+        let fetches = scheduler.start_fetches(|_| true);
+        assert_eq!(ranges(&fetches), vec![file.page(1, 0, 1).start..200 * KIB]);
     }
 
     /// Stands in for the decoder. It reads the pages at one position of all
