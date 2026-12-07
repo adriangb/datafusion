@@ -38,6 +38,8 @@
 //! |---|---|
 //! | The decoder asks for ranges | [`Scheduler::fetch_required`]: read-ahead starts first, so that the next part holds them. The ranges that no fetch holds are fetched now, even if the window is full |
 //! | The first request, of a plan larger than the window | The request is a fetch of its own. Read-ahead starts after it |
+//! | The row filter has not read a row | Read-ahead waits, unless the plan fits in the window |
+//! | The row filter passes less than one row for each batch | Read-ahead skips the pages of the columns that only the output reads |
 //!
 //! | Row group | Fetches | In the window |
 //! |---|---|---|
@@ -142,11 +144,19 @@ pub(crate) type Plan = Box<dyn Iterator<Item = PlanItem> + Send>;
 pub(crate) struct Leaves {
     /// The decoder requests the column chunk as one range.
     pub(crate) whole_chunks: Vec<bool>,
+    /// The scan has a row filter, and no predicate reads the column. The
+    /// decoder reads a page of it only if a row of the page passes the
+    /// filter. See [`Scheduler::set_output_read_ahead`].
+    pub(crate) filtered_output: Vec<bool>,
 }
 
 impl Leaves {
     fn whole_chunk(&self, leaf: usize) -> bool {
         self.whole_chunks.get(leaf).copied().unwrap_or(false)
+    }
+
+    fn filtered_output(&self, leaf: usize) -> bool {
+        self.filtered_output.get(leaf).copied().unwrap_or(false)
     }
 }
 
@@ -435,6 +445,11 @@ pub(crate) struct Scheduler {
     /// Row groups pulled from `plan`, in plan order.
     planned: VecDeque<PlannedRowGroup>,
     leaves: Leaves,
+    /// See [`Self::set_output_read_ahead`].
+    output_read_ahead: Option<bool>,
+    /// The longest run of [`Leaves::filtered_output`] pages in the plan of
+    /// the row groups pulled so far.
+    output_batch: u64,
     covered: Coverage,
     in_flight: Vec<Fetch>,
     held: Vec<Held>,
@@ -467,6 +482,8 @@ impl Scheduler {
             lookahead: None,
             planned: VecDeque::new(),
             leaves,
+            output_read_ahead: Some(true),
+            output_batch: 0,
             covered: Coverage::default(),
             in_flight: vec![],
             held: vec![],
@@ -488,6 +505,20 @@ impl Scheduler {
     #[cfg(test)]
     pub(crate) fn held(&self) -> &[Held] {
         &self.held
+    }
+
+    /// Whether to read ahead the pages of the [`Leaves::filtered_output`]
+    /// columns. The decoder reads such a page only if a row of it passes the
+    /// row filter, and the plan lists all of them. The caller sets
+    /// `Some(false)` while the filter passes less than one row for each
+    /// batch: then most of these pages are not read, and the decoder asks
+    /// for the ones it reads.
+    ///
+    /// `None`: the filter has not read a row yet, so the scan cannot know.
+    /// Read-ahead waits, unless the rest of the plan fits in the window. The
+    /// decoder asks for the pages of the first window itself.
+    pub(crate) fn set_output_read_ahead(&mut self, read_ahead: Option<bool>) {
+        self.output_read_ahead = read_ahead;
     }
 
     /// Follow a rebuilt decoder: its plan covers only the row groups it
@@ -554,6 +585,16 @@ impl Scheduler {
                 .filter(|unit| unit.dictionary)
                 .map(|unit| (unit.range.start, unit.range.end)),
         );
+        let mut run = 0;
+        for unit in &units {
+            match unit.column {
+                Some(column) if self.leaves.filtered_output(column) => {
+                    run += unit.len();
+                    self.output_batch = self.output_batch.max(run);
+                }
+                _ => run = 0,
+            }
+        }
         let units: VecDeque<Unit> = units
             .into_iter()
             .filter(|unit| !self.covered.contains(&unit.range))
@@ -587,6 +628,10 @@ impl Scheduler {
     /// Whether read-ahead leaves `unit` to the decoder's requests.
     fn skips(&self, unit: &Unit) -> bool {
         self.covered.contains(&unit.range)
+            || (self.output_read_ahead == Some(false)
+                && unit
+                    .column
+                    .is_some_and(|column| self.leaves.filtered_output(column)))
     }
 
     /// The bytes left to read ahead in the next row group that `keep`
@@ -820,7 +865,7 @@ impl Scheduler {
         mut keep: impl FnMut(usize) -> bool,
     ) -> Vec<Fetch> {
         let mut started = vec![];
-        if self.first_fetch {
+        if (self.output_read_ahead.is_none() && !self.plan_fits()) || self.first_fetch {
             return started;
         }
         // A part needs a fetch for each column, which can be more than
@@ -830,11 +875,20 @@ impl Scheduler {
             let Some(row_group_bytes) = self.next_row_group(&mut keep) else {
                 break;
             };
+            // Without read-ahead of the filtered output columns, the decoder
+            // asks for their pages. Keep room for the longest run of them in
+            // the plan, up to half of the window.
+            let reserved = if self.output_read_ahead != Some(false) {
+                0
+            } else {
+                self.output_batch.min(self.window / 2)
+            };
             let free = self
                 .window
-                .saturating_sub(self.charged())
+                .saturating_sub(self.charged() + reserved)
                 .min(self.memory.available());
-            let target = target_part(self.window.saturating_sub(self.pinned()));
+            let target =
+                target_part(self.window.saturating_sub(self.pinned() + reserved));
             // Wait until the window has room for a whole part. A part that
             // only fills the room left would be small, and so would be the
             // part that follows it when it is released. This check is cheap,
@@ -1463,6 +1517,53 @@ mod tests {
         scheduler.sync_memory();
         let fetches = scheduler.start_fetches(|_| true);
         assert_eq!(ranges(&fetches), vec![file.page(1, 0, 1).start..200 * KIB]);
+    }
+
+    /// With a row filter that passes few rows, read-ahead fetches the
+    /// predicate columns only, and keeps room for the output pages of one
+    /// batch. The decoder asks for the output pages that it reads.
+    #[test]
+    fn filtered_output_pages_wait_for_the_filter() {
+        let file = file(3, 10, &[column(0, 10 * KIB), column(0, 30 * KIB)]);
+        let leaves = Leaves {
+            whole_chunks: vec![false, false],
+            filtered_output: vec![false, true],
+        };
+
+        // The filter passes rows: both columns are fetched ahead.
+        let (mut scheduler, _pool) = file.scheduler(MIB, leaves.clone());
+        let fetches = scheduler.start_fetches(|_| true);
+        assert_eq!(ranges(&fetches), vec![0..400 * KIB, 400 * KIB..800 * KIB]);
+
+        // The filter has not read a row: read-ahead waits for it, unless the
+        // plan fits in the window.
+        let (mut scheduler, _pool) = file.scheduler(MIB, leaves.clone());
+        scheduler.set_output_read_ahead(None);
+        assert_eq!(scheduler.start_fetches(|_| true), vec![]);
+        let (mut scheduler, _pool) = file.scheduler(2 * MIB, leaves.clone());
+        scheduler.set_output_read_ahead(None);
+        let fetches = scheduler.start_fetches(|_| true);
+        assert_eq!(
+            ranges(&fetches),
+            vec![0..400 * KIB, 400 * KIB..800 * KIB, 800 * KIB..1200 * KIB]
+        );
+
+        // The filter passes few rows: only the predicate column is. One
+        // batch reads one 30 KiB page of the output column, so read-ahead
+        // leaves 30 KiB of the window free.
+        let window = 230 * KIB;
+        let (mut scheduler, pool) = file.scheduler(window, leaves);
+        scheduler.set_output_read_ahead(Some(false));
+        let fetches = scheduler.start_fetches(|_| true);
+        let predicate = |row_group: usize| {
+            file.page(row_group, 0, 0).start..file.page(row_group, 0, 9).end
+        };
+        assert_eq!(ranges(&fetches), vec![predicate(0), predicate(1)]);
+        assert_eq!(pool.reserved() as u64, 200 * KIB);
+        let output = file.page(0, 1, 4);
+        let required = scheduler.fetch_required(vec![output.clone()], |_| true);
+        assert_eq!(ranges(&required.fetches), vec![output]);
+        assert_eq!(pool.reserved() as u64, window);
     }
 
     /// Stands in for the decoder. It reads the pages at one position of all
