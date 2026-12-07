@@ -1,0 +1,1160 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+//! The scheduling policy of Parquet read-ahead
+//! (`datafusion.execution.parquet.read_ahead_bytes`).
+//!
+//! [`Scheduler`] decides which byte ranges to fetch and when. It does no I/O
+//! and holds no data: its caller starts the fetches that it returns, and
+//! reports when a fetch lands and when the decoder has released its bytes.
+//!
+//! ```text
+//!   plan ranges ─────►┌───────────┐──► fetches to start
+//!                     │ Scheduler │
+//!   landed, released ►└───────────┘──► memory reservation
+//! ```
+//!
+//! # Policy
+//!
+//! The scheduler reads the decoder's plan in decode order and cuts it into
+//! *parts*. A part is a run of consecutive plan ranges of one row group. The
+//! scheduler starts the next part when the window has room for it:
+//!
+//! ```text
+//!        ┌───────────────────── start_fetches ◄────────────────────┐
+//!        ▼                                                         │
+//!   next part = the rest of the row group, if it fits in the free  │
+//!               window; else the next ranges, up to `target_part`  │
+//!        │                                                         │
+//!   room for it in the window? ── no ──► stop: wait for a release  │
+//!        │ yes                                                     │
+//!        ▼                                                         │
+//!   merge its ranges into fetches: one for each run of ranges      │
+//!   at most `gap_limit` apart, at most `MAX_PART` bytes. Charge. ──┘
+//! ```
+//!
+//! | Case | Rule |
+//! |---|---|
+//!
+//! | Row group | Fetches | In the window |
+//! |---|---|---|
+//! | Fits in the free window | One for each run of adjacent columns | Several row groups |
+//! | Larger | One for each column and part | Three parts: the decoder holds one, two are in flight |
+//!
+//! # The memory bound
+//!
+//! The charge is the bytes of the fetches in flight plus the bytes of the
+//! allocations that the decoder still holds, gaps included. Read-ahead never
+//! starts a fetch that takes the charge above the window. The charge exceeds
+//! the window.
+//!
+//! An allocation is free only when the decoder has released every slice of
+//! it. Two rules keep one long-lived slice from holding a large allocation:
+//!
+//! * Each planned range of a fetch is pushed as its own slice. The gaps
+//!   between them are not pushed.
+//! * The decoder holds a dictionary page until its row group ends. If a row
+//!   group is fetched in parts, the caller pushes a copy of a dictionary
+//!   page that shares a fetch with data pages (see [`Push::copy`]). Then the
+//!   fetch is free when the decoder has released its data pages.
+//!
+//! The scheduler knows that an allocation is free from its caller, which
+//! uses [`Bytes::is_unique`]. Data that a reader shares with a cache is
+//! never unique: its charge stays until its row group ends.
+//!
+//! [`Bytes::is_unique`]: bytes::Bytes::is_unique
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::Range;
+use std::sync::Arc;
+
+use datafusion_execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation, UnboundedMemoryPool,
+};
+
+/// No part starts while this many fetches are in flight, and the caller
+/// keeps this many idle readers. A part can need one fetch for each column,
+/// so more fetches than this can be in flight. The window in bytes is the
+/// main limit. This limit keeps a wide window over small row groups from
+/// taking every connection of the object store client.
+pub(crate) const MAX_FETCHES_IN_FLIGHT: usize = 8;
+
+pub(crate) const KIB: u64 = 1024;
+pub(crate) const MIB: u64 = 1024 * KIB;
+
+/// The largest gap between two ranges that one fetch reads through. The gap
+/// costs bytes, a separate fetch costs a round trip.
+///
+/// 1 MiB is the gap that `object_store` reads through by default, so the
+/// requests are not more numerous than without read-ahead. At about 90 MiB/s
+/// for each connection, 1 MiB takes 11 ms, less than any round trip to an
+/// object store. A gap is charged to the window, so it is at most 1/16 of it.
+pub(crate) fn gap_limit(window: u64) -> u64 {
+    (window / 16).clamp(64 * KIB, MIB)
+}
+
+/// The largest part of a row group that is fetched in parts.
+///
+/// One connection moves about 8 MiB in the time of one round trip (60 to
+/// 90 ms at 90 MiB/s). A larger part takes longer to transfer than to
+/// request, so a second request on another connection delivers it sooner.
+const MAX_PART: u64 = 8 * MIB;
+
+/// The smallest part: a smaller fetch is all round trip.
+const MIN_PART: u64 = 64 * KIB;
+
+/// The size of a part of a row group that does not fit in the free window,
+/// given the bytes of the window that parts can use.
+///
+/// A third of the usable window. The last pages of a part hold rows of the
+/// batch that also reads the first pages of the next part, so the decoder
+/// holds a part until the next one has landed. With thirds, two parts are in
+/// flight while the decoder holds one. Smaller parts would cost more GETs,
+/// one for each column and part, for little more throughput.
+pub(crate) fn target_part(usable: u64) -> u64 {
+    (usable / 3).clamp(MIN_PART, MAX_PART)
+}
+
+/// One range of the decoder's scan plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlanItem {
+    pub(crate) range: Range<u64>,
+    pub(crate) row_group: usize,
+    /// Leaf column index in the file.
+    pub(crate) column: usize,
+    /// The range is the dictionary page of a column chunk.
+    pub(crate) dictionary: bool,
+}
+
+/// The ranges that the decoder may still read, in the order it reads them.
+pub(crate) type Plan = Box<dyn Iterator<Item = PlanItem> + Send>;
+
+/// How the scan reads each leaf column.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Leaves {
+    /// The decoder requests the column chunk as one range.
+    pub(crate) whole_chunks: Vec<bool>,
+}
+
+impl Leaves {
+    fn whole_chunk(&self, leaf: usize) -> bool {
+        self.whole_chunks.get(leaf).copied().unwrap_or(false)
+    }
+}
+
+/// The smallest range pushed into the decoder: a planned range, or the
+/// byte-contiguous planned ranges of a column chunk that the decoder requests
+/// as one range. The decoder serves a request only from one pushed buffer
+/// that contains all of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unit {
+    range: Range<u64>,
+    row_group: usize,
+    /// `None` for a range that the decoder asked for.
+    column: Option<usize>,
+    /// A dictionary page on its own.
+    dictionary: bool,
+}
+
+impl Unit {
+    fn len(&self) -> u64 {
+        self.range.end - self.range.start
+    }
+}
+
+/// The units of one row group that read-ahead has not taken, in plan order.
+struct PlannedRowGroup {
+    row_group: usize,
+    units: VecDeque<Unit>,
+    /// Total length of `units`.
+    bytes: u64,
+}
+
+/// The units of one row group's planned ranges, in plan order. The ranges of
+/// a whole-chunk column merge into units of byte-contiguous ranges, at the
+/// place of the first of them. The dictionary page of such a column is
+/// inside its unit, as it is inside the decoder's request.
+fn units_of(ranges: Vec<PlanItem>, leaves: &Leaves) -> Vec<Unit> {
+    let mut units: Vec<Unit> = Vec::with_capacity(ranges.len());
+    // The index in `units` of the last unit of each whole-chunk column.
+    let mut last: HashMap<usize, usize> = HashMap::new();
+    for planned in ranges {
+        let column = planned.column;
+        if leaves.whole_chunk(column) {
+            if let Some(&idx) = last.get(&column)
+                && units[idx].range.end == planned.range.start
+            {
+                units[idx].range.end = planned.range.end;
+                units[idx].dictionary = false;
+                continue;
+            }
+            last.insert(column, units.len());
+        }
+        units.push(Unit {
+            range: planned.range,
+            row_group: planned.row_group,
+            column: Some(column),
+            dictionary: planned.dictionary,
+        });
+    }
+    units
+}
+
+/// A slice of a [`Fetch`] to push into the decoder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Push {
+    pub(crate) range: Range<u64>,
+    /// `Some`: push a copy of the bytes, an allocation of its own that is
+    /// charged under this id. See [`Scheduler::release`].
+    pub(crate) copy: Option<u64>,
+}
+
+/// One fetch: a contiguous byte range of one row group, read with one call.
+/// It includes the gaps between the ranges it was made for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Fetch {
+    pub(crate) id: u64,
+    pub(crate) range: Range<u64>,
+    pub(crate) row_group: usize,
+    /// The slices to push, sorted and disjoint.
+    pub(crate) pushes: Vec<Push>,
+    /// The decoder holds a slice of this fetch until its row group ends: an
+    /// uncopied dictionary page of a row group that is fetched in parts.
+    pinned: bool,
+    /// The fetches that started together have the same number.
+    part: u64,
+}
+
+impl Fetch {
+    pub(crate) fn len(&self) -> u64 {
+        self.range.end - self.range.start
+    }
+
+    /// The bytes of the copies in `pushes`.
+    fn copied(&self) -> u64 {
+        self.pushes
+            .iter()
+            .filter(|push| push.copy.is_some())
+            .map(|push| push.range.end - push.range.start)
+            .sum()
+    }
+
+    /// What the fetch takes of the window: its bytes and the copies.
+    pub(crate) fn charge(&self) -> u64 {
+        self.len() + self.copied()
+    }
+
+    fn contains(&self, range: &Range<u64>) -> bool {
+        self.pushes
+            .iter()
+            .any(|push| push.range.start <= range.start && range.end <= push.range.end)
+    }
+}
+
+/// An allocation that the decoder holds slices of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Held {
+    /// The id of the [`Fetch`] or of the [`Push::copy`].
+    pub(crate) id: u64,
+    pub(crate) bytes: u64,
+    pub(crate) row_group: usize,
+    /// See [`Fetch::pinned`]. Also set for a copy.
+    pinned: bool,
+}
+
+/// Byte ranges that are fetched or in flight, so that read-ahead does not
+/// fetch them again.
+#[derive(Default)]
+struct Coverage {
+    /// Keyed by `(start, end)`. The value is the row group and, for a
+    /// planned unit, its column. A range the decoder asked for has no column.
+    ranges: BTreeMap<(u64, u64), (usize, Option<usize>)>,
+    /// At least the length of the longest range in `ranges`, so that a
+    /// lookup stops after the ranges that can contain the requested range.
+    max_len: u64,
+}
+
+impl Coverage {
+    fn insert(&mut self, range: &Range<u64>, row_group: usize, column: Option<usize>) {
+        self.max_len = self.max_len.max(range.end - range.start);
+        self.ranges
+            .insert((range.start, range.end), (row_group, column));
+    }
+
+    /// Whether one range in the coverage contains all of `range`.
+    fn contains(&self, range: &Range<u64>) -> bool {
+        self.ranges
+            .range(..=(range.start, u64::MAX))
+            .rev()
+            .take_while(|((start, _), _)| start.saturating_add(self.max_len) >= range.end)
+            .any(|((_, end), _)| *end >= range.end)
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(Range<u64>, usize, Option<usize>) -> bool) {
+        self.ranges
+            .retain(|&(start, end), &mut (row_group, column)| {
+                keep(start..end, row_group, column)
+            });
+    }
+}
+
+/// Accounts read-ahead in the [`MemoryPool`]: the allocations that the
+/// decoder still holds, plus the fetches in flight, each at its full length
+/// including gaps. Bytes the decoder asks for are always reserved.
+/// Speculative read-ahead takes only what the pool can grant.
+pub(crate) struct ReadAheadMemory {
+    pool: Arc<dyn MemoryPool>,
+    reservation: MemoryReservation,
+}
+
+impl ReadAheadMemory {
+    /// Register a consumer in `pool`, or in an unbounded pool if `None`.
+    pub(crate) fn new(pool: Option<Arc<dyn MemoryPool>>, partition: usize) -> Self {
+        let pool = pool.unwrap_or_else(|| Arc::new(UnboundedMemoryPool::default()));
+        let reservation =
+            MemoryConsumer::new(format!("ParquetReadAhead[{partition}]")).register(&pool);
+        Self { pool, reservation }
+    }
+
+    /// Reserve bytes the decoder needs. Never fails and can exceed the pool
+    /// limit: the decoder cannot continue without these bytes.
+    pub(crate) fn reserve_required(&self, bytes: u64) {
+        self.reservation.grow(to_usize(bytes));
+    }
+
+    /// Bytes the pool can grant now. Unlimited if the pool has no limit or
+    /// does not report one (then [`Self::try_reserve_speculative`] decides).
+    pub(crate) fn available(&self) -> u64 {
+        match self.pool.memory_limit() {
+            MemoryLimit::Finite(limit) => {
+                limit.saturating_sub(self.pool.reserved()) as u64
+            }
+            MemoryLimit::Infinite | MemoryLimit::Unknown => u64::MAX,
+        }
+    }
+
+    /// Reserve bytes for speculative read-ahead. `false` if the pool refuses.
+    pub(crate) fn try_reserve_speculative(&self, bytes: u64) -> bool {
+        self.reservation.try_grow(to_usize(bytes)).is_ok()
+    }
+
+    /// Set the reservation to what is held plus what is in flight.
+    pub(crate) fn sync(&self, held: u64, in_flight: u64) {
+        self.reservation
+            .resize(to_usize(held.saturating_add(in_flight)));
+    }
+}
+
+pub(crate) fn to_usize(bytes: u64) -> usize {
+    usize::try_from(bytes).unwrap_or(usize::MAX)
+}
+
+/// The read-ahead policy for one file scan. See the [module docs](self).
+pub(crate) struct Scheduler {
+    window: u64,
+    /// The rest of the decoder's plan, after `lookahead`.
+    plan: Plan,
+    /// The first planned range of the row group after the last one in
+    /// `planned`.
+    lookahead: Option<PlanItem>,
+    /// Row groups pulled from `plan`, in plan order.
+    planned: VecDeque<PlannedRowGroup>,
+    leaves: Leaves,
+    covered: Coverage,
+    in_flight: Vec<Fetch>,
+    held: Vec<Held>,
+    next_id: u64,
+    /// The first byte of each row group, sorted by it.
+    row_group_starts: Vec<(u64, usize)>,
+    /// The `(start, end)` of the dictionary-page units of the row groups in
+    /// `pulled`, to know a requested dictionary page.
+    dictionaries: HashSet<(u64, u64)>,
+    memory: ReadAheadMemory,
+}
+
+impl Scheduler {
+    /// `row_group_starts`: the first byte and the index of each row group.
+    pub(crate) fn new(
+        window: u64,
+        plan: Plan,
+        mut row_group_starts: Vec<(u64, usize)>,
+        leaves: Leaves,
+        memory: ReadAheadMemory,
+    ) -> Self {
+        row_group_starts.sort_unstable();
+        Self {
+            window,
+            plan,
+            lookahead: None,
+            planned: VecDeque::new(),
+            leaves,
+            covered: Coverage::default(),
+            in_flight: vec![],
+            held: vec![],
+            next_id: 0,
+            row_group_starts,
+            dictionaries: HashSet::new(),
+            memory,
+        }
+    }
+
+    /// The fetches in flight.
+    pub(crate) fn in_flight(&self) -> &[Fetch] {
+        &self.in_flight
+    }
+
+    /// The allocations that the decoder still holds.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> &[Held] {
+        &self.held
+    }
+
+    /// Follow a rebuilt decoder: its plan covers only the row groups it
+    /// still reads, and lists the ranges it holds too.
+    ///
+    /// Building the decoder released the buffered bytes of the leaf columns
+    /// it does not read (`reads_leaf`), so their coverage goes. A later
+    /// rebuild that reads them again plans them, and read-ahead fetches them
+    /// again. A fetch in flight lands after the rebuild and stays buffered,
+    /// so its coverage stays. The ranges the decoder asked for belong to the
+    /// row group that just ended.
+    pub(crate) fn reset_plan(
+        &mut self,
+        plan: Plan,
+        leaves: Leaves,
+        reads_leaf: impl Fn(usize) -> bool,
+    ) {
+        self.plan = plan;
+        self.lookahead = None;
+        self.planned.clear();
+        self.leaves = leaves;
+        let in_flight = &self.in_flight;
+        self.covered.retain(|range, _, column| {
+            column.is_some_and(&reads_leaf)
+                || in_flight.iter().any(|fetch| fetch.contains(&range))
+        });
+    }
+
+    /// Forget the coverage of the row groups that `live` rejects.
+    pub(crate) fn retain_row_groups(&mut self, live: impl Fn(usize) -> bool) {
+        self.covered.retain(|_, row_group, _| live(row_group));
+    }
+
+    /// Pull the next row group from the plan into `planned`. `false` at the
+    /// end of the plan.
+    fn pull_row_group(&mut self) -> bool {
+        let Some(first) = self.lookahead.take().or_else(|| self.plan.next()) else {
+            return false;
+        };
+        let row_group = first.row_group;
+        let mut ranges = vec![first];
+        for next in self.plan.by_ref() {
+            if next.row_group != row_group {
+                self.lookahead = Some(next);
+                break;
+            }
+            ranges.push(next);
+        }
+        let units = units_of(ranges, &self.leaves);
+        self.dictionaries.extend(
+            units
+                .iter()
+                .filter(|unit| unit.dictionary)
+                .map(|unit| (unit.range.start, unit.range.end)),
+        );
+        let units: VecDeque<Unit> = units
+            .into_iter()
+            .filter(|unit| !self.covered.contains(&unit.range))
+            .collect();
+        let bytes = units.iter().map(Unit::len).sum();
+        self.planned.push_back(PlannedRowGroup {
+            row_group,
+            units,
+            bytes,
+        });
+        true
+    }
+
+    /// Whether read-ahead leaves `unit` to the decoder's requests.
+    fn skips(&self, unit: &Unit) -> bool {
+        self.covered.contains(&unit.range)
+    }
+
+    /// The bytes left to read ahead in the next row group that `keep`
+    /// accepts. Row groups before it are dropped.
+    fn next_row_group(&mut self, keep: &mut impl FnMut(usize) -> bool) -> Option<u64> {
+        loop {
+            if self.planned.is_empty() && !self.pull_row_group() {
+                return None;
+            }
+            // Drop the units at the front that read-ahead does not fetch.
+            while let Some(unit) = self.planned[0].units.front()
+                && self.skips(unit)
+            {
+                let len = unit.len();
+                let front = &mut self.planned[0];
+                front.bytes -= len;
+                front.units.pop_front();
+            }
+            let front = &self.planned[0];
+            if front.units.is_empty() || !keep(front.row_group) {
+                self.planned.pop_front();
+                continue;
+            }
+            return Some(front.bytes);
+        }
+    }
+
+    /// The units of the next row group that read-ahead fetches, in plan
+    /// order.
+    fn candidates(&self) -> Vec<Unit> {
+        let units = self.planned[0].units.iter();
+        units.filter(|unit| !self.skips(unit)).cloned().collect()
+    }
+
+    /// Remove `units`, the first units of [`Self::candidates`], and the
+    /// skipped units before them from the next row group.
+    fn taken(&mut self, units: &[Unit]) {
+        let Some(last) = units.last() else {
+            return;
+        };
+        let front = &mut self.planned[0];
+        while let Some(unit) = front.units.pop_front() {
+            front.bytes -= unit.len();
+            if unit == *last {
+                break;
+            }
+        }
+    }
+
+    /// The fetches of `units`: one for each run of units of one row group
+    /// that are at most [`gap_limit`] apart and span at most [`MAX_PART`]
+    /// bytes. The fetches have no id yet.
+    ///
+    /// `release_early`: the decoder holds a dictionary page until its row
+    /// group ends, and a slice of a fetch holds all of the fetch that long.
+    /// So that the decoder can release the data pages of a fetch before
+    /// that, a copy is pushed of each dictionary page that shares a fetch
+    /// with other units. The copy is charged in addition to the fetch. If
+    /// the dictionary pages are more than half of a fetch, the copies would
+    /// cost more than they free: then the fetch stays until the row group
+    /// ends (see [`Fetch::pinned`]).
+    fn fetches_of(
+        &self,
+        units: &[Unit],
+        release_early: bool,
+        gap_limit: u64,
+    ) -> Vec<Fetch> {
+        let mut sorted: Vec<&Unit> = units.iter().collect();
+        sorted.sort_by_key(|unit| unit.range.start);
+        let mut fetches: Vec<Fetch> = vec![];
+        for unit in sorted {
+            let push = Push {
+                range: unit.range.clone(),
+                copy: None,
+            };
+            if let Some(fetch) = fetches.last_mut()
+                && fetch.row_group == unit.row_group
+                && unit.range.start <= fetch.range.end.saturating_add(gap_limit)
+                && unit.range.end.max(fetch.range.end) - fetch.range.start <= MAX_PART
+            {
+                fetch.range.end = fetch.range.end.max(unit.range.end);
+                fetch.pushes.push(push);
+                continue;
+            }
+            fetches.push(Fetch {
+                id: 0,
+                range: unit.range.clone(),
+                row_group: unit.row_group,
+                pushes: vec![push],
+                pinned: false,
+                part: 0,
+            });
+        }
+        if !release_early {
+            return fetches;
+        }
+        for fetch in &mut fetches {
+            let dictionaries: u64 = fetch
+                .pushes
+                .iter()
+                .filter(|push| self.is_dictionary(&push.range))
+                .map(|push| push.range.end - push.range.start)
+                .sum();
+            if fetch.pushes.len() == 1 || dictionaries * 2 > fetch.len() {
+                fetch.pinned = dictionaries > 0;
+                continue;
+            }
+            for push in &mut fetch.pushes {
+                if self.is_dictionary(&push.range) {
+                    // The id is set in `start`.
+                    push.copy = Some(0);
+                }
+            }
+        }
+        fetches
+    }
+
+    fn is_dictionary(&self, range: &Range<u64>) -> bool {
+        self.dictionaries.contains(&(range.start, range.end))
+    }
+
+    /// The fetches of the longest prefix of `units` that charges at most
+    /// `limit` bytes, and the length of the prefix. The prefix has at least
+    /// one unit if that charges at most `free` bytes.
+    fn part(&self, units: &[Unit], free: u64, limit: u64) -> (usize, Vec<Fetch>) {
+        let gap_limit = gap_limit(self.window);
+        let charge = |len: usize| -> (u64, Vec<Fetch>) {
+            let fetches = self.fetches_of(&units[..len], true, gap_limit);
+            (fetches.iter().map(Fetch::charge).sum(), fetches)
+        };
+        // The charge does not decrease with the length of the prefix.
+        let (mut fits, mut over) = (0, units.len() + 1);
+        while over - fits > 1 {
+            let mid = fits + (over - fits) / 2;
+            if charge(mid).0 <= limit {
+                fits = mid;
+            } else {
+                over = mid;
+            }
+        }
+        if fits == 0 && !units.is_empty() && charge(1).0 <= free {
+            fits = 1;
+        }
+        (fits, charge(fits).1)
+    }
+
+    /// The bytes of the window in use: the fetches in flight and the
+    /// allocations that the decoder holds.
+    pub(crate) fn charged(&self) -> u64 {
+        let (held, in_flight) = self.charges();
+        held + in_flight
+    }
+
+    /// The bytes that the decoder holds, and the bytes in flight.
+    fn charges(&self) -> (u64, u64) {
+        let held = self.held.iter().map(|held| held.bytes).sum();
+        let in_flight = self.in_flight.iter().map(Fetch::charge).sum();
+        (held, in_flight)
+    }
+
+    /// The read-ahead parts that have a fetch in flight.
+    fn parts_in_flight(&self) -> usize {
+        let parts: HashSet<u64> = self.in_flight.iter().map(|fetch| fetch.part).collect();
+        parts.len()
+    }
+
+    /// The bytes of the window that parts cannot use: the allocations that
+    /// hold a dictionary page of a row group that is fetched in parts, which
+    /// the decoder holds until the row group ends.
+    fn pinned(&self) -> u64 {
+        let held = self.held.iter().filter(|held| held.pinned);
+        let held: u64 = held.map(|held| held.bytes).sum();
+        let in_flight: u64 = self
+            .in_flight
+            .iter()
+            .map(|fetch| match fetch.pinned {
+                true => fetch.len(),
+                false => fetch.copied(),
+            })
+            .sum();
+        held + in_flight
+    }
+
+    fn start(&mut self, mut fetch: Fetch) -> Fetch {
+        fetch.id = self.next_id;
+        self.next_id += 1;
+        for push in &mut fetch.pushes {
+            if push.copy.is_some() {
+                push.copy = Some(self.next_id);
+                self.next_id += 1;
+            }
+        }
+        self.in_flight.push(fetch.clone());
+        fetch
+    }
+
+    /// The read-ahead fetches to start now: as many as the window has room
+    /// for. Ranges of row groups that `keep` rejects are skipped: the
+    /// decoder asks for them if it reads them after all.
+    pub(crate) fn start_fetches(
+        &mut self,
+        mut keep: impl FnMut(usize) -> bool,
+    ) -> Vec<Fetch> {
+        let mut started = vec![];
+        // A part needs a fetch for each column, which can be more than
+        // `MAX_FETCHES_IN_FLIGHT`. Two parts in flight keep the decoder
+        // supplied, so the limit does not apply to the second one.
+        while self.in_flight.len() < MAX_FETCHES_IN_FLIGHT || self.parts_in_flight() < 2 {
+            let Some(row_group_bytes) = self.next_row_group(&mut keep) else {
+                break;
+            };
+            let free = self
+                .window
+                .saturating_sub(self.charged())
+                .min(self.memory.available());
+            let target = target_part(self.window.saturating_sub(self.pinned()));
+            // Wait until the window has room for a whole part. A part that
+            // only fills the room left would be small, and so would be the
+            // part that follows it when it is released. This check is cheap,
+            // and it ends most calls: the window is full.
+            if free < target.min(row_group_bytes) {
+                break;
+            }
+            let units = self.candidates();
+            // The charge of fetches includes the gaps between the units and
+            // the copies. Take the rest of the row group if that fits: its
+            // fetches are released when the row group ends, as its
+            // dictionary pages are, so they need no copies. Split a row
+            // group into parts only if it does not fit: each part costs a
+            // GET for each column it reads.
+            let rest = self.fetches_of(&units, false, gap_limit(self.window));
+            let rest_bytes: u64 = rest.iter().map(Fetch::charge).sum();
+            // The same check, with the gaps.
+            if free < target.min(rest_bytes) {
+                break;
+            }
+            let (len, fetches) = if rest_bytes <= free {
+                (units.len(), rest)
+            } else {
+                self.part(&units, free, free.min(target))
+            };
+            let units = &units[..len];
+            let bytes: u64 = fetches.iter().map(Fetch::charge).sum();
+            if units.is_empty() || !self.memory.try_reserve_speculative(bytes) {
+                break;
+            }
+            self.taken(units);
+            for unit in units {
+                self.covered
+                    .insert(&unit.range, unit.row_group, unit.column);
+            }
+            let part = self.next_id;
+            for mut fetch in fetches {
+                fetch.part = part;
+                started.push(self.start(fetch));
+            }
+        }
+        started
+    }
+
+    /// The fetch `id` finished. With `hold`, the caller pushed its data into
+    /// the decoder: the fetch and each of its copies stay charged until
+    /// [`Self::release`].
+    pub(crate) fn land(&mut self, id: u64, hold: bool) -> Option<Fetch> {
+        let idx = self.in_flight.iter().position(|fetch| fetch.id == id)?;
+        let fetch = self.in_flight.swap_remove(idx);
+        if hold {
+            self.held.push(Held {
+                id: fetch.id,
+                bytes: fetch.len(),
+                row_group: fetch.row_group,
+                pinned: fetch.pinned,
+            });
+            for push in &fetch.pushes {
+                if let Some(id) = push.copy {
+                    self.held.push(Held {
+                        id,
+                        bytes: push.range.end - push.range.start,
+                        row_group: fetch.row_group,
+                        pinned: true,
+                    });
+                }
+            }
+        }
+        Some(fetch)
+    }
+
+    /// The decoder holds no slice of the allocations that `gone` accepts.
+    pub(crate) fn release(&mut self, mut gone: impl FnMut(&Held) -> bool) {
+        self.held.retain(|held| !gone(held));
+    }
+
+    /// Set the reservation to [`Self::charged`].
+    pub(crate) fn sync_memory(&self) {
+        let (held, in_flight) = self.charges();
+        self.memory.sync(held, in_flight);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_memory(&mut self, memory: ReadAheadMemory) {
+        self.memory = memory;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use datafusion_execution::memory_pool::GreedyMemoryPool;
+
+    /// A column of a test file. Each of its column chunks is a dictionary
+    /// page of `dictionary` bytes (none if 0), then pages of `page` bytes.
+    #[derive(Clone, Copy)]
+    struct Column {
+        dictionary: u64,
+        page: u64,
+        /// The scan reads the column.
+        read: bool,
+    }
+
+    fn column(dictionary: u64, page: u64) -> Column {
+        Column {
+            dictionary,
+            page,
+            read: true,
+        }
+    }
+
+    /// A test file. Its row groups and column chunks are adjacent, from
+    /// byte 0. Every column chunk has the same number of pages, and the
+    /// pages at the same position hold the same rows.
+    struct File {
+        /// The decoder's plan: each row group in turn, and in a row group
+        /// the pages at one position in turn, of each read column. The
+        /// dictionary page of a column chunk is before its first page.
+        plan: Vec<PlanItem>,
+        starts: Vec<(u64, usize)>,
+        /// `chunks[row_group][column]`.
+        chunks: Vec<Vec<Chunk>>,
+    }
+
+    /// The dictionary page of a column chunk (empty if none) and its pages.
+    type Chunk = (Range<u64>, Vec<Range<u64>>);
+
+    fn file(row_groups: usize, pages: usize, columns: &[Column]) -> File {
+        let mut offset = 0;
+        let mut file = File {
+            plan: vec![],
+            starts: vec![],
+            chunks: vec![],
+        };
+        for row_group in 0..row_groups {
+            file.starts.push((offset, row_group));
+            let chunks: Vec<Chunk> = columns
+                .iter()
+                .map(|column| {
+                    let dictionary = offset..offset + column.dictionary;
+                    offset = dictionary.end;
+                    let pages = (0..pages)
+                        .map(|_| {
+                            offset += column.page;
+                            offset - column.page..offset
+                        })
+                        .collect();
+                    (dictionary, pages)
+                })
+                .collect();
+            for page in 0..pages {
+                for (idx, column) in columns.iter().enumerate() {
+                    if !column.read {
+                        continue;
+                    }
+                    let (dictionary, pages) = &chunks[idx];
+                    if page == 0 && !dictionary.is_empty() {
+                        file.plan.push(PlanItem {
+                            range: dictionary.clone(),
+                            row_group,
+                            column: idx,
+                            dictionary: true,
+                        });
+                    }
+                    file.plan.push(PlanItem {
+                        range: pages[page].clone(),
+                        row_group,
+                        column: idx,
+                        dictionary: false,
+                    });
+                }
+            }
+            file.chunks.push(chunks);
+        }
+        file
+    }
+
+    impl File {
+        fn dictionary(&self, row_group: usize, column: usize) -> Range<u64> {
+            self.chunks[row_group][column].0.clone()
+        }
+
+        fn page(&self, row_group: usize, column: usize, page: usize) -> Range<u64> {
+            self.chunks[row_group][column].1[page].clone()
+        }
+
+        /// From the start of the column chunk to the end of page `page`.
+        fn through(&self, row_group: usize, column: usize, page: usize) -> Range<u64> {
+            self.dictionary(row_group, column).start
+                ..self.page(row_group, column, page).end
+        }
+
+        /// A scheduler for the file, past its first fetch, and its pool.
+        fn scheduler(
+            &self,
+            window: u64,
+            leaves: Leaves,
+        ) -> (Scheduler, Arc<dyn MemoryPool>) {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 40));
+            let scheduler = Scheduler::new(
+                window,
+                Box::new(self.plan.clone().into_iter()),
+                self.starts.clone(),
+                leaves,
+                ReadAheadMemory::new(Some(Arc::clone(&pool)), 0),
+            );
+            (scheduler, pool)
+        }
+    }
+
+    fn ranges(fetches: &[Fetch]) -> Vec<Range<u64>> {
+        fetches.iter().map(|fetch| fetch.range.clone()).collect()
+    }
+
+    /// The ranges that `fetch` pushes, and those of them that are copies.
+    fn pushes(fetch: &Fetch) -> (Vec<Range<u64>>, Vec<Range<u64>>) {
+        let all = fetch.pushes.iter().map(|push| push.range.clone());
+        let copies = fetch.pushes.iter().filter(|push| push.copy.is_some());
+        (
+            all.collect(),
+            copies.map(|push| push.range.clone()).collect(),
+        )
+    }
+
+    fn land_all(scheduler: &mut Scheduler) {
+        for fetch in scheduler.in_flight().to_vec() {
+            scheduler.land(fetch.id, true);
+        }
+    }
+
+    /// Row groups that fit in the free window are fetched whole, one fetch
+    /// each, up to `MAX_FETCHES_IN_FLIGHT`.
+    #[test]
+    fn small_row_groups_are_fetched_whole() {
+        let file = file(10, 10, &[column(0, 10 * KIB)]);
+        let (mut scheduler, pool) = file.scheduler(MIB, Leaves::default());
+        let fetches = scheduler.start_fetches(|_| true);
+        let row_group = |idx: u64| idx * 100 * KIB..(idx + 1) * 100 * KIB;
+        assert_eq!(MAX_FETCHES_IN_FLIGHT, 8);
+        assert_eq!(ranges(&fetches), (0..8).map(row_group).collect::<Vec<_>>());
+        assert_eq!(scheduler.charged(), 800 * KIB);
+        assert_eq!(pool.reserved() as u64, 800 * KIB);
+        // Each page is pushed as a slice of its own.
+        let pages: Vec<_> = (0..10).map(|page| file.page(0, 0, page)).collect();
+        assert_eq!(pushes(&fetches[0]), (pages, vec![]));
+
+        // The two row groups left start once fetches land: they fit in the
+        // 224 KiB of the window that are free.
+        assert_eq!(scheduler.start_fetches(|_| true), vec![]);
+        land_all(&mut scheduler);
+        let fetches = scheduler.start_fetches(|_| true);
+        assert_eq!(ranges(&fetches), vec![row_group(8), row_group(9)]);
+        assert_eq!(scheduler.charged(), MIB - 24 * KIB);
+    }
+
+    /// A row group that fits in the free window is one fetch through its
+    /// column chunks. Its dictionary pages are not copied: the decoder
+    /// holds all of the fetch until the row group ends.
+    #[test]
+    fn row_group_that_fits_is_one_fetch_without_copies() {
+        let columns = [column(20 * KIB, 10 * KIB), column(20 * KIB, 10 * KIB)];
+        let file = file(1, 5, &columns);
+        let (mut scheduler, pool) = file.scheduler(MIB, Leaves::default());
+        let fetches = scheduler.start_fetches(|_| true);
+        assert_eq!(ranges(&fetches), vec![0..140 * KIB]);
+        let (pushed, copies) = pushes(&fetches[0]);
+        assert_eq!(pushed.len(), 12);
+        assert_eq!(pushed[0], file.dictionary(0, 0));
+        assert_eq!(pushed[6], file.dictionary(0, 1));
+        assert_eq!(copies, vec![]);
+        assert_eq!(pool.reserved() as u64, 140 * KIB);
+    }
+
+    /// A row group larger than the window is fetched in parts of a third of
+    /// the usable window, one fetch for each column. Three parts fill the
+    /// window. The next part starts when the decoder releases the first.
+    #[test]
+    fn large_row_group_is_fetched_in_parts() {
+        let columns = [column(30 * KIB, 10 * KIB), column(30 * KIB, 10 * KIB)];
+        let file = file(1, 200, &columns);
+        let window = 1200 * KIB;
+        let (mut scheduler, pool) = file.scheduler(window, Leaves::default());
+        let fetches = scheduler.start_fetches(|_| true);
+        assert_eq!(
+            ranges(&fetches),
+            vec![
+                // Part 1 is 400 KiB: the two dictionary pages, their copies,
+                // and 14 pages of each column.
+                file.through(0, 0, 13),
+                file.through(0, 1, 13),
+                // The copies stay until the row group ends, so parts 2 and
+                // 3 are a third of the other 1140 KiB: 19 pages of each
+                // column.
+                file.page(0, 0, 14).start..file.page(0, 0, 32).end,
+                file.page(0, 1, 14).start..file.page(0, 1, 32).end,
+                file.page(0, 0, 33).start..file.page(0, 0, 51).end,
+                file.page(0, 1, 33).start..file.page(0, 1, 51).end,
+            ]
+        );
+        // Only the dictionary pages are copies.
+        assert_eq!(pushes(&fetches[0]).1, vec![file.dictionary(0, 0)]);
+        assert_eq!(pushes(&fetches[1]).1, vec![file.dictionary(0, 1)]);
+        assert_eq!(pushes(&fetches[2]).1, vec![]);
+        assert_eq!(fetches[0].charge(), 200 * KIB);
+        assert_eq!(scheduler.charged(), 1160 * KIB);
+        assert_eq!(pool.reserved() as u64, 1160 * KIB);
+
+        // The window is full, also after the fetches land.
+        land_all(&mut scheduler);
+        assert_eq!(scheduler.start_fetches(|_| true), vec![]);
+
+        // The decoder releases the data pages of part 1. The copies of the
+        // dictionary pages stay.
+        let part_1 = [fetches[0].id, fetches[1].id];
+        scheduler.release(|held| part_1.contains(&held.id));
+        scheduler.sync_memory();
+        assert_eq!(pool.reserved() as u64, 820 * KIB);
+        let fetches = scheduler.start_fetches(|_| true);
+        assert_eq!(
+            ranges(&fetches),
+            vec![
+                file.page(0, 0, 52).start..file.page(0, 0, 70).end,
+                file.page(0, 1, 52).start..file.page(0, 1, 70).end,
+            ]
+        );
+        assert_eq!(pool.reserved() as u64, window);
+    }
+
+    /// A fetch is at most `MAX_PART` bytes, so a large row group that fits
+    /// in the window is fetched on several connections.
+    #[test]
+    fn large_fetch_is_split() {
+        let file = file(1, 20, &[column(0, MIB)]);
+        let (mut scheduler, _pool) = file.scheduler(64 * MIB, Leaves::default());
+        let fetches = scheduler.start_fetches(|_| true);
+        assert_eq!(
+            ranges(&fetches),
+            vec![0..8 * MIB, 8 * MIB..16 * MIB, 16 * MIB..20 * MIB]
+        );
+    }
+
+    /// Stands in for the decoder. It reads the pages at one position of all
+    /// columns at a time. It holds a page until it reads the next page of
+    /// the column, and a dictionary page until the row group ends.
+    struct Reader<'a> {
+        file: &'a File,
+        columns: &'a [Column],
+        /// The id of each allocation it holds slices of, and the slices.
+        held: Vec<(u64, Vec<Range<u64>>)>,
+        /// Every range pushed so far.
+        pushed: Vec<Range<u64>>,
+    }
+
+    impl Reader<'_> {
+        /// The ranges that it reads at `page` of `row_group`.
+        fn reads(&self, row_group: usize, page: usize) -> Vec<Range<u64>> {
+            let mut ranges = vec![];
+            for (idx, column) in self.columns.iter().enumerate() {
+                if column.read {
+                    ranges.push(self.file.dictionary(row_group, idx));
+                    ranges.push(self.file.page(row_group, idx, page));
+                }
+            }
+            ranges.retain(|range| !range.is_empty());
+            ranges
+        }
+
+        fn push(&mut self, fetch: &Fetch) {
+            let mut slices = vec![];
+            for push in &fetch.pushes {
+                self.pushed.push(push.range.clone());
+                match push.copy {
+                    Some(id) => self.held.push((id, vec![push.range.clone()])),
+                    None => slices.push(push.range.clone()),
+                }
+            }
+            self.held.push((fetch.id, slices));
+        }
+
+        /// Drop the slices that are not read at or after `page` of
+        /// `row_group`. Returns the ids of the allocations that are free.
+        fn release(&mut self, row_group: usize, page: usize) -> Vec<u64> {
+            let chunks = &self.file.chunks[row_group];
+            let end = chunks.last().unwrap().1.last().unwrap().end;
+            let mut free = vec![];
+            for (id, slices) in &mut self.held {
+                // It holds the slices of later row groups, the dictionary
+                // pages of this one, and its pages from `page` on.
+                slices.retain(|slice| {
+                    slice.start >= end
+                        || chunks.iter().any(|(dictionary, pages)| {
+                            dictionary == slice || pages[page..].contains(slice)
+                        })
+                });
+                if slices.is_empty() {
+                    free.push(*id);
+                }
+            }
+            self.held.retain(|(_, slices)| !slices.is_empty());
+            free
+        }
+    }
+
+    /// The charge never exceeds the window, read-ahead fetches every range
+    /// before the decoder asks for it, and it fetches each range once.
+    #[test]
+    fn charge_stays_within_the_window() {
+        let narrow = [column(30 * KIB, 10 * KIB), column(0, 50 * KIB)];
+        let wide = [
+            column(10 * KIB, 4 * KIB),
+            Column {
+                dictionary: 20 * KIB,
+                page: 30 * KIB,
+                read: false,
+            },
+            column(100 * KIB, 20 * KIB),
+            column(0, 40 * KIB),
+            column(5 * KIB, KIB),
+        ];
+        for (columns, pages, row_groups) in [
+            (&narrow[..], 100, 3),
+            (&wide[..], 300, 2),
+            (&wide[..], 5, 40),
+        ] {
+            for window in [MIB, 3 * MIB, 16 * MIB] {
+                let file = file(row_groups, pages, columns);
+                let (mut scheduler, pool) = file.scheduler(window, Leaves::default());
+                let mut reader = Reader {
+                    file: &file,
+                    columns,
+                    held: vec![],
+                    pushed: vec![],
+                };
+                for row_group in 0..row_groups {
+                    for page in 0..pages {
+                        let free = reader.release(row_group, page);
+                        scheduler.release(|held| free.contains(&held.id));
+                        scheduler.sync_memory();
+                        scheduler.start_fetches(|_| true);
+                        assert!(scheduler.charged() <= window);
+                        assert_eq!(pool.reserved() as u64, scheduler.charged());
+                        for fetch in scheduler.in_flight().to_vec() {
+                            reader.push(&fetch);
+                            scheduler.land(fetch.id, true);
+                        }
+                        let missing: Vec<_> = reader
+                            .reads(row_group, page)
+                            .into_iter()
+                            .filter(|range| !reader.pushed.contains(range))
+                            .collect();
+                        assert_eq!(missing, vec![], "window {window}");
+                    }
+                }
+                reader.pushed.sort_by_key(|range| range.start);
+                let mut plan: Vec<_> =
+                    file.plan.iter().map(|item| item.range.clone()).collect();
+                plan.sort_by_key(|range| range.start);
+                assert_eq!(reader.pushed, plan);
+            }
+        }
+    }
+}

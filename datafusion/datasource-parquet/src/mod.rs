@@ -23,6 +23,9 @@ mod opener;
 mod page_filter;
 mod projection_read_plan;
 mod push_decoder;
+// The Parquet opener uses the scheduler once a follow-up wires in read-ahead.
+#[expect(dead_code)]
+mod read_ahead;
 mod reader;
 mod row_filter;
 mod row_group_filter;
