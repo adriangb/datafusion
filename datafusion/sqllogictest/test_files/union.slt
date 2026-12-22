@@ -1551,6 +1551,45 @@ SELECT 5, 2, 7 AS z;
 0 0 0
 5 2 7
 
+# A right branch alias spelled like the qualified name of a column in the same branch.
+query II rowsort
+SELECT 1 AS c1, 2 AS c2
+UNION ALL
+SELECT b, b + 10 AS "set_alias_t.b" FROM set_alias_t;
+----
+1 11
+1 2
+2 12
+
+query II rowsort
+SELECT 1 AS c1, 2 AS c2
+UNION ALL
+SELECT b + 10 AS "set_alias_t.b", b FROM set_alias_t;
+----
+1 2
+11 1
+12 2
+
+# A left branch field name spelled like the qualified name of a right branch column.
+query II rowsort
+SELECT 1 AS c1, 2 AS "set_alias_t.b"
+UNION ALL
+SELECT b, b + 10 FROM set_alias_t;
+----
+1 11
+1 2
+2 12
+
+# A right branch alias equal to the unqualified name of a column in the same branch.
+query II rowsort
+SELECT 1 AS c1, 2 AS c2
+UNION ALL
+SELECT set_alias_t.b, b + 10 AS b FROM set_alias_t;
+----
+1 11
+1 2
+2 12
+
 # Swapped and overlapping aliases in INTERSECT / EXCEPT still pair by position.
 query II
 SELECT 1 AS p, 2 AS q

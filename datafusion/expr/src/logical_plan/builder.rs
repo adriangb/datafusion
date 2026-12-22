@@ -2256,23 +2256,32 @@ fn project_with_validation(
     // the left side's schema while preserving unique user aliases so clauses
     // like GROUP BY / HAVING / QUALIFY / DISTINCT ON can still resolve them.
     if let Some(schema) = &schema {
-        let output_name = |expr: &Expr| match expr {
-            Expr::Column(c) => c.name.clone(),
-            Expr::Alias(a) => a.name.clone(),
-            _ => expr.schema_name().to_string(),
+        // A qualified output `t.x` conflicts with an unqualified output named
+        // `x` (ambiguous reference) and with one named `t.x` (duplicate name).
+        let output_names = |expr: &Expr| {
+            let schema_name = expr.schema_name().to_string();
+            let unqualified_name = match expr {
+                Expr::Column(c) => Some(&c.name),
+                Expr::Alias(a) => Some(&a.name),
+                _ => None,
+            }
+            .filter(|name| **name != schema_name)
+            .cloned();
+            unqualified_name.into_iter().chain([schema_name])
         };
         let mut name_counts: HashMap<String, usize> =
             HashMap::with_capacity(projected_expr.len());
-        for expr in &projected_expr {
-            *name_counts.entry(output_name(expr)).or_default() += 1;
+        for name in projected_expr.iter().flat_map(output_names) {
+            *name_counts.entry(name).or_default() += 1;
         }
         let mut reserved: HashSet<String> = projected_expr
             .iter()
-            .filter_map(|expr| match expr {
-                Expr::Column(c) => Some(c.name.clone()),
-                Expr::Alias(a) if name_counts[&a.name] == 1 => Some(a.name.clone()),
-                _ => None,
+            .filter(|expr| match expr {
+                Expr::Column(_) => true,
+                Expr::Alias(a) => name_counts[&a.name] == 1,
+                _ => false,
             })
+            .flat_map(output_names)
             .collect();
         let next_unique_name =
             |base: &str, idx: usize, reserved: &mut HashSet<String>| {
@@ -2300,7 +2309,7 @@ fn project_with_validation(
                     }
                 }
                 _ => {
-                    let current = output_name(expr);
+                    let current = expr.schema_name().to_string();
                     let is_dup = name_counts[&current] > 1;
                     if !reserved.contains(field.name())
                         || is_dup
