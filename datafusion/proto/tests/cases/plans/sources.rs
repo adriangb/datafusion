@@ -26,6 +26,7 @@ use datafusion::datasource::physical_plan::{
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::Operator;
+use datafusion::parquet::arrow::RowNumber;
 use datafusion::physical_expr::LexOrdering;
 use datafusion::physical_plan::expressions::{
     BinaryExpr, Column, PhysicalSortExpr, col, lit,
@@ -853,6 +854,62 @@ async fn roundtrip_parquet_exec_with_table_partition_cols() -> Result<()> {
             .build();
 
     roundtrip_test(DataSourceExec::from_data_source(scan_config))
+}
+
+#[test]
+fn roundtrip_parquet_exec_with_virtual_columns() -> Result<()> {
+    let table_schema = TableSchemaBuilder::new(Arc::new(Schema::new(vec![Field::new(
+        "col",
+        DataType::Utf8,
+        false,
+    )])))
+    .with_table_partition_cols(vec![Arc::new(Field::new("part", DataType::Int64, false))])
+    .with_virtual_columns(vec![Arc::new(
+        Field::new("row_number", DataType::Int64, false).with_extension_type(RowNumber),
+    )])
+    .build();
+    let ordering = LexOrdering::from([PhysicalSortExpr::new_default(col(
+        "row_number",
+        table_schema.table_schema(),
+    )?)]);
+    let scan_config = FileScanConfigBuilder::new(
+        ObjectStoreUrl::local_filesystem(),
+        Arc::new(ParquetSource::new(table_schema.clone())),
+    )
+    .with_projection_indices(Some(vec![2, 0]))?
+    .with_output_ordering(vec![ordering.clone()])
+    .build();
+
+    let decoded = roundtrip_file_scan_config(scan_config)?;
+    let decoded_schema = decoded.file_source.table_schema();
+    assert_eq!(decoded_schema.table_schema(), table_schema.table_schema());
+    assert_eq!(
+        decoded_schema.virtual_columns(),
+        table_schema.virtual_columns()
+    );
+    assert_eq!(decoded.output_ordering, vec![ordering]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_file_row_index_executes() -> Result<()> {
+    let ctx = all_types_context().await?;
+    let plan = ctx
+        .sql("select id, file_row_index() as i from alltypes_plain")
+        .await?
+        .create_physical_plan()
+        .await?;
+    let decoded = roundtrip_test_and_return(
+        Arc::clone(&plan),
+        &ctx,
+        &DefaultPhysicalExtensionCodec {},
+        &DefaultPhysicalProtoConverter {},
+    )?;
+
+    let expected = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+    let actual = datafusion::physical_plan::collect(decoded, ctx.task_ctx()).await?;
+    assert_eq!(actual, expected);
+    Ok(())
 }
 
 #[derive(Debug, Clone, Eq)]

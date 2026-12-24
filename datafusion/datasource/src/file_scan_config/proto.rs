@@ -24,7 +24,7 @@
 
 use std::sync::Arc;
 
-use arrow::datatypes::Schema;
+use arrow::datatypes::{FieldRef, Schema, SchemaBuilder};
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::utils::{usize_from_wire, usize_to_wire};
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
@@ -36,7 +36,8 @@ use datafusion_physical_expr_common::sort_expr::{
 };
 use datafusion_physical_plan::proto::{ExecutionPlanDecodeCtx, ExecutionPlanEncodeCtx};
 use datafusion_proto_models::datafusion_common::{
-    CompressionTypeVariant as ProtoCompressionTypeVariant, Schema as ProtoSchema,
+    CompressionTypeVariant as ProtoCompressionTypeVariant, Field as ProtoField,
+    Schema as ProtoSchema,
 };
 use datafusion_proto_models::protobuf;
 
@@ -115,6 +116,12 @@ impl FileScanConfig {
         fields.extend(table_partition_cols.iter().cloned());
         let schema = Schema::new(fields).with_metadata(file_schema.metadata.clone());
 
+        let virtual_columns = table_schema
+            .virtual_columns()
+            .iter()
+            .map(|field| field.as_ref().try_into())
+            .collect::<Result<Vec<_>, _>>()?;
+
         let projection_exprs = file_source
             .projection()
             .map(|projection_exprs| {
@@ -162,7 +169,7 @@ impl FileScanConfig {
             output_partitioning: proto_output_partitioning,
             file_compression_type: proto_file_compression_type,
             preserve_order: Some(*preserve_order),
-            virtual_columns: vec![],
+            virtual_columns,
         })
     }
 
@@ -198,10 +205,14 @@ impl FileScanConfig {
             output_partitioning,
             file_compression_type,
             preserve_order,
-            virtual_columns: _,
+            virtual_columns,
         } = conf;
 
-        let expression_schema = parse_file_scan_schema(proto_schema.as_ref())?;
+        // Expressions can reference any column of the table schema.
+        let file_scan_schema = parse_file_scan_schema(proto_schema.as_ref())?;
+        let mut expression_schema = SchemaBuilder::from(file_scan_schema.as_ref());
+        expression_schema.extend(parse_virtual_columns(virtual_columns)?);
+        let expression_schema = expression_schema.finish();
 
         let decoded_constraints = constraints
             .as_ref()
@@ -327,9 +338,9 @@ impl FileScanConfig {
         Ok(config)
     }
 
-    /// Parse a [`TableSchema`] (file schema + partition columns) from a
-    /// [`protobuf::FileScanExecConf`]. File sources use this to rebuild their
-    /// concrete source before calling [`FileScanConfig::try_from_proto`].
+    /// Parse a [`TableSchema`] (file schema + partition columns + virtual
+    /// columns) from a [`protobuf::FileScanExecConf`]. File sources use this to
+    /// rebuild their concrete source before calling [`FileScanConfig::try_from_proto`].
     ///
     /// Byte-compatible with the former `parse_table_schema_from_proto`.
     pub fn parse_table_schema_from_proto(
@@ -363,8 +374,16 @@ impl FileScanConfig {
 
         Ok(TableSchema::builder(file_schema)
             .with_table_partition_cols(table_partition_cols)
+            .with_virtual_columns(parse_virtual_columns(&conf.virtual_columns)?)
             .build())
     }
+}
+
+fn parse_virtual_columns(columns: &[ProtoField]) -> Result<Vec<FieldRef>> {
+    columns
+        .iter()
+        .map(|column| Ok(Arc::new(column.try_into()?)))
+        .collect()
 }
 
 /// Parse the full (file + partition columns) schema off the base conf.
