@@ -162,6 +162,7 @@ impl FileScanConfig {
             output_partitioning: proto_output_partitioning,
             file_compression_type: proto_file_compression_type,
             preserve_order: Some(*preserve_order),
+            virtual_columns: vec![],
         })
     }
 
@@ -197,6 +198,7 @@ impl FileScanConfig {
             output_partitioning,
             file_compression_type,
             preserve_order,
+            virtual_columns: _,
         } = conf;
 
         let expression_schema = parse_file_scan_schema(proto_schema.as_ref())?;

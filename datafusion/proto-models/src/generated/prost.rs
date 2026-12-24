@@ -2150,6 +2150,10 @@ pub struct FileScanExecConf {
     /// legacy behavior of deriving this from output_ordering.
     #[prost(bool, optional, tag = "17")]
     pub preserve_order: ::core::option::Option<bool>,
+    /// Columns that the file reader generates, such as a row number. They follow the
+    /// columns of `schema` in the table schema, and `schema` does not contain them.
+    #[prost(message, repeated, tag = "18")]
+    pub virtual_columns: ::prost::alloc::vec::Vec<super::datafusion_common::Field>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MemoryScanExecNode {
