@@ -1384,6 +1384,9 @@ message FileScanExecConf {
   // Whether file processing order must be preserved. Absent payloads retain the
   // legacy behavior of deriving this from output_ordering.
   optional bool preserve_order = 17;
+  // Columns that the file reader generates, such as a row number. They follow the
+  // columns of `schema` in the table schema, and `schema` does not contain them.
+  repeated datafusion_common.Field virtual_columns = 18;
 }
 
 // Identifies which Arrow IPC format an `ArrowSource` reads.
