@@ -305,7 +305,7 @@ async fn limits_offsets_and_projection_keep_row_filter() -> Result<()> {
 }
 
 #[tokio::test]
-async fn custom_adapter_disables_statistics_pruning() -> Result<()> {
+async fn adapter_keeps_statistics_pruning() -> Result<()> {
     let dir = eight_files();
     let ctx = context(true);
     let table = table(&dir, None, false, true);
@@ -316,7 +316,7 @@ async fn custom_adapter_disables_statistics_pruning() -> Result<()> {
             .iter()
             .map(|g| g.len())
             .sum::<usize>(),
-        8
+        2
     );
     Ok(())
 }

@@ -6,6 +6,7 @@ use crate::cache::default_cache::DefaultCache;
 pub use crate::cache::{
     Cache, CacheValue, FileMetadataCacheKey, SchemaFingerprint, TableScopedPath,
 };
+use arrow::datatypes::SchemaRef;
 use datafusion_common::HashMap;
 use datafusion_common::heap_size::{DFHeapSize, DFHeapSizeCtx};
 use datafusion_common::{Result, Statistics};
@@ -96,6 +97,10 @@ pub struct CachedFileMetadata {
     pub statistics: Arc<Statistics>,
     /// Cached ordering for the file.
     pub ordering: Option<LexOrdering>,
+    /// If set, `statistics` and `ordering` describe the columns of this schema,
+    /// which are the columns stored in the file. Otherwise they describe the
+    /// columns of the `file_schema` behind `schema_fingerprint`.
+    pub physical_schema: Option<SchemaRef>,
 }
 
 impl CachedFileMetadata {
@@ -111,13 +116,45 @@ impl CachedFileMetadata {
             schema_fingerprint,
             statistics,
             ordering,
+            physical_schema: None,
         }
     }
 
-    /// Check if this cached entry is still valid for the given metadata.
+    /// Marks `statistics` and `ordering` as describing the columns stored in
+    /// the file, whose schema is `physical_schema`.
+    pub fn with_physical_schema(mut self, physical_schema: SchemaRef) -> Self {
+        self.physical_schema = Some(physical_schema);
+        self
+    }
+
+    /// Check if this cached entry holds statistics of the `file_schema` columns
+    /// that are still valid for the given metadata.
     ///
     /// Returns true if the file size, last modified time, and schema match.
+    /// Returns false for an entry with a `physical_schema`, because its
+    /// statistics describe other columns. See [`Self::physical_schema_if_valid`].
     pub fn is_valid_for(
+        &self,
+        current_meta: &ObjectMeta,
+        current_schema_fingerprint: &Arc<SchemaFingerprint>,
+    ) -> bool {
+        self.physical_schema.is_none()
+            && self.matches(current_meta, current_schema_fingerprint)
+    }
+
+    /// Returns the schema that `statistics` and `ordering` refer to if they
+    /// describe the stored columns and are still valid for the given metadata.
+    pub fn physical_schema_if_valid(
+        &self,
+        current_meta: &ObjectMeta,
+        current_schema_fingerprint: &Arc<SchemaFingerprint>,
+    ) -> Option<&SchemaRef> {
+        self.physical_schema
+            .as_ref()
+            .filter(|_| self.matches(current_meta, current_schema_fingerprint))
+    }
+
+    fn matches(
         &self,
         current_meta: &ObjectMeta,
         current_schema_fingerprint: &Arc<SchemaFingerprint>,
@@ -145,7 +182,8 @@ impl DFHeapSize for CachedFileMetadata {
             + self.meta.location.as_ref().heap_size(ctx)
             + self.statistics.heap_size(ctx)
         // Do not deep-count `schema_fingerprint`: each ListingTable shares one
-        // fingerprint across all cached files.
+        // fingerprint across all cached files. `physical_schema` is likewise
+        // shared by the files of a scan that have the same schema.
         //TODO add ordering once LexOrdering/PhysicalExpr implements DFHeapSize
     }
 }

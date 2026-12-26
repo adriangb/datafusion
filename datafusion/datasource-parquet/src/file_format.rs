@@ -27,7 +27,7 @@ use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_sink_config::FileSinkConfig;
 
 use datafusion_datasource::file_format::{
-    FileFormat, FileFormatFactory, ensure_unique_field_names,
+    FileFormat, FileFormatFactory, PhysicalFileMeta, ensure_unique_field_names,
 };
 
 use datafusion_common::Statistics;
@@ -446,6 +446,31 @@ async fn fetch_stats_and_ordering(
     )
 }
 
+/// Decoding a footer and converting its statistics is CPU bound and grows with
+/// the number of columns. Callers such as `ListingTable` do this for many files
+/// concurrently from a single planning task, so run it in its own task to spread
+/// that work over the runtime's threads instead of decoding every file on the
+/// thread polling the planner. As in `spawn_buffered`, only spawn from a
+/// multi-thread tokio runtime.
+async fn spawn_metadata_task<T: Send + 'static>(
+    fetch: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle)
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+        {
+            SpawnedTask::spawn(fetch)
+                .join_unwind()
+                .await
+                .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
+        }
+        // Otherwise do the work on this task, where the caller polls it
+        // together with the other files (for example in `ListingTable`'s
+        // `buffer_unordered`).
+        _ => fetch.await,
+    }
+}
+
 #[async_trait]
 impl FileFormat for ParquetFormat {
     fn get_ext(&self) -> String {
@@ -648,12 +673,6 @@ impl FileFormat for ParquetFormat {
         let file_metadata_cache = file_metadata_cache(state, store);
         let metadata_size_hint = self.metadata_size_hint();
 
-        // Decoding the footer and converting its statistics is CPU bound and
-        // grows with the number of columns. Callers such as `ListingTable` run
-        // this for many files concurrently from a single planning task, so run
-        // it in its own task to spread that work over the runtime's threads
-        // instead of decoding every file on the thread polling the planner.
-        // As in `spawn_buffered`, only spawn from a multi-thread tokio runtime.
         let store = Arc::clone(store);
         let object = object.clone();
         let fetch = async move {
@@ -667,21 +686,51 @@ impl FileFormat for ParquetFormat {
             )
             .await
         };
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle)
-                if handle.runtime_flavor()
-                    == tokio::runtime::RuntimeFlavor::MultiThread =>
-            {
-                SpawnedTask::spawn(fetch)
-                    .join_unwind()
-                    .await
-                    .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
-            }
-            // Otherwise do the work on this task, where the caller polls it
-            // together with the other files (for example in `ListingTable`'s
-            // `buffer_unordered`).
-            _ => fetch.await,
-        }
+        spawn_metadata_task(fetch).await
+    }
+
+    async fn infer_physical_file_meta(
+        &self,
+        state: &dyn Session,
+        store: &Arc<dyn ObjectStore>,
+        table_schema: SchemaRef,
+        object: &ObjectMeta,
+    ) -> Result<Option<PhysicalFileMeta>> {
+        let file_decryption_properties =
+            get_file_decryption_properties(state, &self.options, &object.location)
+                .await?;
+        let file_metadata_cache = file_metadata_cache(state, store);
+        let metadata_size_hint = self.metadata_size_hint();
+        let options = &self.options.global;
+        let coerce_int96 = self.coerce_int96().map(arrow::datatypes::TimeUnit::from);
+        let coerce_int96_tz = options
+            .coerce_int96_tz
+            .as_ref()
+            .map(|tz| Arc::<str>::from(tz.as_str()));
+        let enable_rle_to_dictionary = options.enable_rle_to_dictionary;
+        let max_distinct_values = options.dictionary_read_max_distinct_values;
+
+        let store = Arc::clone(store);
+        let object = object.clone();
+        let fetch = async move {
+            let reader = DFParquetMetadata::new(store.as_ref(), &object)
+                .with_metadata_size_hint(metadata_size_hint)
+                .with_decryption_properties(file_decryption_properties)
+                .with_file_metadata_cache(file_metadata_cache)
+                .with_coerce_int96(coerce_int96)
+                .with_coerce_int96_tz(coerce_int96_tz)
+                .with_enable_rle_to_dictionary(enable_rle_to_dictionary)
+                .with_dictionary_read_max_distinct_values(max_distinct_values);
+            let metadata = reader.fetch_metadata().await?;
+            let schema = Arc::new(reader.physical_schema(&metadata, &table_schema)?);
+            let statistics = DFParquetMetadata::statistics_with_physical_schema(
+                &metadata, &schema, &schema,
+            )?;
+            let ordering =
+                crate::metadata::ordering_from_parquet_metadata(&metadata, &schema)?;
+            Ok(PhysicalFileMeta::new(schema, statistics).with_ordering(ordering))
+        };
+        spawn_metadata_task(fetch).await.map(Some)
     }
 
     async fn create_physical_plan(

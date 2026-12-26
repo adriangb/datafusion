@@ -935,34 +935,28 @@ impl DataSource for FileScanConfig {
             self.validated_output_ordering(),
         )
         .with_constraints(self.constraints.clone());
-        // Filters only remove rows. A custom adapter can change their values.
-        if self
-            .expr_adapter_factory
-            .as_ref()
-            .is_none_or(|factory| factory.is_equivalent_to_default())
-        {
-            let col_stats = &self.statistics.column_statistics;
-            let projected_stats = self
-                .file_source
-                .exact_filter()
-                .is_none()
-                .then(|| self.file_source.projection())
-                .flatten()
-                .map(|p| p.column_indices())
-                .filter(|indices| indices.len() < col_stats.len())
-                .map(|indices| {
-                    let mut stats =
-                        vec![ColumnStatistics::new_unknown(); col_stats.len()];
-                    for idx in indices {
-                        if let Some(stat) = col_stats.get(idx) {
-                            stats[idx] = stat.clone();
-                        }
+        // `statistics` describe the table columns, whatever adapter reads the files.
+        // Filters only remove rows.
+        let col_stats = &self.statistics.column_statistics;
+        let projected_stats = self
+            .file_source
+            .exact_filter()
+            .is_none()
+            .then(|| self.file_source.projection())
+            .flatten()
+            .map(|p| p.column_indices())
+            .filter(|indices| indices.len() < col_stats.len())
+            .map(|indices| {
+                let mut stats = vec![ColumnStatistics::new_unknown(); col_stats.len()];
+                for idx in indices {
+                    if let Some(stat) = col_stats.get(idx) {
+                        stats[idx] = stat.clone();
                     }
-                    stats
-                });
-            eq_properties = eq_properties
-                .with_column_statistics(projected_stats.as_deref().unwrap_or(col_stats));
-        }
+                }
+                stats
+            });
+        eq_properties = eq_properties
+            .with_column_statistics(projected_stats.as_deref().unwrap_or(col_stats));
 
         // Only a filter that the source applies exactly gives valid equivalences.
         // A filter that is used only for pruning lets non-matching rows through.

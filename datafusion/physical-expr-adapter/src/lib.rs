@@ -11,9 +11,11 @@
 
 //! Physical expression schema adaptation utilities for DataFusion
 
+mod file_mapping;
 pub mod rewrite;
 pub mod schema_rewriter;
 
+pub use file_mapping::FileToTableMapping;
 pub use schema_rewriter::{
     BatchAdapter, BatchAdapterFactory, DefaultPhysicalExprAdapter,
     DefaultPhysicalExprAdapterFactory, PhysicalExprAdapter, PhysicalExprAdapterFactory,

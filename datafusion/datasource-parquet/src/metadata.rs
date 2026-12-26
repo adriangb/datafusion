@@ -7,7 +7,10 @@
 
 use crate::file_format::ObjectStoreFetch;
 use crate::leaf_resolver::LeafResolver;
-use crate::schema_coercion::{dictionary_reads_enabled, promote_dictionary_columns};
+use crate::schema_coercion::{
+    apply_file_schema_type_coercions_with_rle, dictionary_reads_enabled,
+    promote_dictionary_columns,
+};
 use crate::{Int96Coercer, apply_file_schema_type_coercions};
 use arrow::array::{Array, ArrayRef, BooleanArray};
 use arrow::compute::kernels::cmp::eq;
@@ -633,6 +636,61 @@ impl<'a> DFParquetMetadata<'a> {
         metadata: &ParquetMetaData,
         logical_file_schema: &SchemaRef,
     ) -> Result<Statistics> {
+        let file_metadata = metadata.file_metadata();
+        let mut physical_file_schema = parquet_to_arrow_schema(
+            file_metadata.schema_descr(),
+            file_metadata.key_value_metadata(),
+        )?;
+        if let Some(merged) =
+            apply_file_schema_type_coercions(logical_file_schema, &physical_file_schema)
+        {
+            physical_file_schema = merged;
+        }
+        Self::statistics_with_physical_schema(
+            metadata,
+            logical_file_schema,
+            &physical_file_schema,
+        )
+    }
+
+    /// The schema the Parquet opener reads this file with when the table's file
+    /// schema is `table_schema`. Contains every column of the file.
+    pub(crate) fn physical_schema(
+        &self,
+        metadata: &ParquetMetaData,
+        table_schema: &Schema,
+    ) -> Result<Schema> {
+        let file_metadata = metadata.file_metadata();
+        let mut schema = parquet_to_arrow_schema(
+            file_metadata.schema_descr(),
+            file_metadata.key_value_metadata(),
+        )?;
+        if let Some(coerced) = apply_file_schema_type_coercions_with_rle(
+            table_schema,
+            &schema,
+            dictionary_reads_enabled(
+                self.enable_rle_to_dictionary,
+                self.dictionary_read_max_distinct_values,
+            ),
+        ) {
+            schema = coerced;
+        }
+        if let Some(time_unit) = &self.coerce_int96
+            && let Some(coerced) =
+                Int96Coercer::new(file_metadata.schema_descr(), &schema, time_unit)
+                    .with_timezone(self.coerce_int96_tz.clone())
+                    .coerce()
+        {
+            schema = coerced;
+        }
+        Ok(schema)
+    }
+
+    pub(crate) fn statistics_with_physical_schema(
+        metadata: &ParquetMetaData,
+        logical_file_schema: &SchemaRef,
+        physical_file_schema: &Schema,
+    ) -> Result<Statistics> {
         let row_groups_metadata = metadata.row_groups();
 
         // Use Statistics::default() as opposed to Statistics::new_unknown()
@@ -655,19 +713,8 @@ impl<'a> DFParquetMetadata<'a> {
 
         let file_metadata = metadata.file_metadata();
         let missing_null_counts_as_zero = missing_null_counts_are_zero(file_metadata);
-        let mut physical_file_schema = parquet_to_arrow_schema(
-            file_metadata.schema_descr(),
-            file_metadata.key_value_metadata(),
-        )?;
-
-        if let Some(merged) =
-            apply_file_schema_type_coercions(logical_file_schema, &physical_file_schema)
-        {
-            physical_file_schema = merged;
-        }
-
         let leaf_resolver =
-            LeafResolver::new(file_metadata.schema_descr(), &physical_file_schema);
+            LeafResolver::new(file_metadata.schema_descr(), physical_file_schema);
 
         statistics.column_statistics = if has_statistics {
             let (mut max_accs, mut min_accs) = create_max_min_accs(logical_file_schema);
@@ -1319,9 +1366,14 @@ fn sorting_columns_to_physical_exprs(
 
     sorting_columns
         .iter()
-        .filter_map(|sc| {
+        // A later sorting column only orders rows that are equal in the earlier
+        // ones, so stop at the first column that has no expression.
+        .map_while(|sc| {
             let parquet_column = parquet_schema.column(sc.column_idx as usize);
-            let name = parquet_column.name();
+            // A leaf of a nested column can share its name with a root column.
+            let [name] = parquet_column.path().parts() else {
+                return None;
+            };
 
             // Find the column in the arrow schema
             let (index, _) = arrow_schema.column_with_name(name)?;

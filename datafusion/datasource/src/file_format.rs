@@ -81,6 +81,39 @@ impl FileMeta {
     }
 }
 
+/// Metadata of one file in terms of the columns stored in that file.
+///
+/// Returned by [`FileFormat::infer_physical_file_meta`]. Unlike [`FileMeta`],
+/// nothing here depends on how a table maps its columns to the file, so callers
+/// can cache it and derive the table's view of the file separately.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PhysicalFileMeta {
+    /// Schema of the columns stored in the file, as the reader produces them.
+    pub schema: SchemaRef,
+    /// Statistics with one entry per field of `schema`.
+    pub statistics: Statistics,
+    /// The ordering of the file, in terms of the columns of `schema`.
+    pub ordering: Option<LexOrdering>,
+}
+
+impl PhysicalFileMeta {
+    /// Creates a new `PhysicalFileMeta` with no ordering.
+    pub fn new(schema: SchemaRef, statistics: Statistics) -> Self {
+        Self {
+            schema,
+            statistics,
+            ordering: None,
+        }
+    }
+
+    /// Sets the ordering of the file.
+    pub fn with_ordering(mut self, ordering: Option<LexOrdering>) -> Self {
+        self.ordering = ordering;
+        self
+    }
+}
+
 /// This trait abstracts all the file format specific implementations
 /// from the [`TableProvider`]. This helps code re-utilization across
 /// providers that support the same file formats.
@@ -170,6 +203,25 @@ pub trait FileFormat: Any + Send + Sync + fmt::Debug {
             statistics,
             ordering,
         })
+    }
+
+    /// Infer the schema, statistics and ordering of the columns stored in the
+    /// file, from a single metadata read.
+    ///
+    /// `table_schema` only selects the representation the reader uses for a
+    /// column, for example `Utf8View` for a string column. The result must not
+    /// describe table columns that the file does not contain.
+    ///
+    /// The default implementation returns `Ok(None)`: the format cannot describe
+    /// the stored columns, and callers use [`Self::infer_stats_and_ordering`].
+    async fn infer_physical_file_meta(
+        &self,
+        _state: &dyn Session,
+        _store: &Arc<dyn ObjectStore>,
+        _table_schema: SchemaRef,
+        _object: &ObjectMeta,
+    ) -> Result<Option<PhysicalFileMeta>> {
+        Ok(None)
     }
 
     /// Take a list of files and convert it to the appropriate executor

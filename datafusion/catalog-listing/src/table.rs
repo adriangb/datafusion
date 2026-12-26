@@ -37,7 +37,9 @@ use datafusion_expr::{
     Expr, Partitioning as LogicalPartitioning, TableProviderFilterPushDown, TableType,
 };
 use datafusion_physical_expr::{create_lex_ordering, create_physical_partitioning};
-use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
+use datafusion_physical_expr_adapter::{
+    DefaultPhysicalExprAdapterFactory, FileToTableMapping, PhysicalExprAdapterFactory,
+};
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::empty::EmptyExec;
@@ -47,7 +49,7 @@ use futures::future::BoxFuture;
 use futures::{Stream, StreamExt, TryStreamExt, future, stream};
 use object_store::ObjectStore;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Result of a file listing operation from [`ListingTable::list_files_for_scan`].
 #[derive(Debug)]
@@ -1005,13 +1007,17 @@ impl ListingTable {
             .try_filter(move |file| {
                 future::ready(seen_files.insert(file.object_meta.location.clone()))
             });
+        let mappings = FileToTableMappings::default();
+        let mappings = &mappings;
         // collect the statistics and ordering if required by the config
         let files = file_list
             .map(|part_file| async {
                 let part_file = part_file?;
                 let (statistics, ordering) = if ctx.config().collect_statistics() {
-                    self.do_collect_statistics_and_ordering(ctx, store, &part_file)
-                        .await?
+                    self.do_collect_statistics_and_ordering(
+                        ctx, store, &part_file, mappings,
+                    )
+                    .await?
                 } else {
                     (Arc::new(Statistics::new_unknown(&self.file_schema)), None)
                 };
@@ -1035,11 +1041,10 @@ impl ListingTable {
         ctx: &dyn Session,
         filters: &[Expr],
     ) -> Option<Arc<datafusion_pruning::PruningPredicate>> {
-        if !ctx.config().collect_statistics() || self.expr_adapter_factory.is_some() {
+        if !ctx.config().collect_statistics() {
             return None;
         }
-        // Custom adapters can change values relative to file statistics, and volatile
-        // expressions must not be evaluated while planning.
+        // Volatile expressions must not be evaluated while planning.
         let filter = filters
             .iter()
             .filter(|f| !f.is_volatile())
@@ -1236,57 +1241,132 @@ impl ListingTable {
         })
     }
 
-    /// Collects statistics and ordering for a given partitioned file.
+    /// Returns the statistics and ordering of the table columns in one file.
     ///
-    /// This method checks if statistics are cached. If cached, it returns the
-    /// cached statistics and infers ordering separately. If not cached, it infers
-    /// both statistics and ordering in a single metadata read for efficiency.
+    /// The cache holds what the format reports about the file. If that describes
+    /// the stored columns, this method maps it to the table columns after the
+    /// lookup, so tables with different adapters can share an entry.
     async fn do_collect_statistics_and_ordering(
         &self,
         ctx: &dyn Session,
         store: &Arc<dyn ObjectStore>,
         part_file: &PartitionedFile,
+        mappings: &FileToTableMappings,
     ) -> datafusion_common::Result<(Arc<Statistics>, Option<LexOrdering>)> {
         let path = TableScopedPath {
             table: part_file.table_reference.clone(),
             path: part_file.object_meta.location.clone(),
         };
         let meta = &part_file.object_meta;
+        let fingerprint = &self.file_schema_fingerprint;
 
-        // Check cache first. The key stays `{table, path}` for cheap lookups;
-        // the cached value carries the schema fingerprint to prevent reusing
-        // stats computed under a different file schema.
+        // The key stays `{table, path}` for cheap lookups; the cached value carries
+        // the schema fingerprint to prevent reusing an entry that was computed for a
+        // different file schema.
         if let Some(cache) = &self.collected_statistics
             && let Some(cached) = cache.get(&path)
-            && cached.is_valid_for(meta, &self.file_schema_fingerprint)
         {
-            // Return cached statistics and ordering
-            return Ok((Arc::clone(&cached.statistics), cached.ordering.clone()));
+            if let Some(schema) = cached.physical_schema_if_valid(meta, fingerprint) {
+                let mapping = mappings.get_or_create(self, schema);
+                return Ok((
+                    Arc::new(mapping.map_statistics(&cached.statistics)),
+                    cached
+                        .ordering
+                        .as_ref()
+                        .and_then(|o| mapping.map_ordering(o)),
+                ));
+            }
+            if cached.is_valid_for(meta, fingerprint) {
+                return Ok(self.unmapped_statistics_and_ordering(
+                    Arc::clone(&cached.statistics),
+                    cached.ordering.clone(),
+                ));
+            }
         }
 
-        // Cache miss or invalid: fetch both statistics and ordering in a single metadata read
-        let file_meta = self
-            .options
-            .format
-            .infer_stats_and_ordering(ctx, store, Arc::clone(&self.file_schema), meta)
-            .await?;
-
-        let statistics = Arc::new(file_meta.statistics);
-
-        // Store in cache
-        if let Some(cache) = &self.collected_statistics {
-            cache.put(
-                &path,
-                CachedFileMetadata::new(
-                    meta.clone(),
-                    Arc::clone(&self.file_schema_fingerprint),
-                    Arc::clone(&statistics),
-                    file_meta.ordering.clone(),
-                ),
+        let format = &self.options.format;
+        let new_entry = |statistics, ordering| {
+            CachedFileMetadata::new(
+                meta.clone(),
+                Arc::clone(fingerprint),
+                statistics,
+                ordering,
+            )
+        };
+        let (entry, result) = if let Some(file_meta) = format
+            .infer_physical_file_meta(ctx, store, Arc::clone(&self.file_schema), meta)
+            .await?
+        {
+            let mapping = mappings.get_or_create(self, &file_meta.schema);
+            let result = (
+                Arc::new(mapping.map_statistics(&file_meta.statistics)),
+                file_meta
+                    .ordering
+                    .as_ref()
+                    .and_then(|o| mapping.map_ordering(o)),
             );
+            let entry = new_entry(Arc::new(file_meta.statistics), file_meta.ordering)
+                // Files with equal schemas share the allocation held by the mapping.
+                .with_physical_schema(Arc::clone(mapping.physical_file_schema()));
+            (entry, result)
+        } else {
+            let file_meta = format
+                .infer_stats_and_ordering(ctx, store, Arc::clone(&self.file_schema), meta)
+                .await?;
+            let statistics = Arc::new(file_meta.statistics);
+            let result = self.unmapped_statistics_and_ordering(
+                Arc::clone(&statistics),
+                file_meta.ordering.clone(),
+            );
+            (new_entry(statistics, file_meta.ordering), result)
+        };
+        if let Some(cache) = &self.collected_statistics {
+            cache.put(&path, entry);
         }
+        Ok(result)
+    }
 
-        Ok((statistics, file_meta.ordering))
+    /// The format matched the table columns to the file itself, without the
+    /// adapter. If the table has an adapter, only the number of rows is reliable.
+    fn unmapped_statistics_and_ordering(
+        &self,
+        statistics: Arc<Statistics>,
+        ordering: Option<LexOrdering>,
+    ) -> (Arc<Statistics>, Option<LexOrdering>) {
+        if self.expr_adapter_factory.is_none() {
+            return (statistics, ordering);
+        }
+        let statistics =
+            Statistics::new_unknown(&self.file_schema).with_num_rows(statistics.num_rows);
+        (Arc::new(statistics), None)
+    }
+}
+
+/// The mappings used by one scan, one for each distinct file schema.
+#[derive(Default)]
+struct FileToTableMappings(Mutex<HashMap<SchemaRef, Arc<FileToTableMapping>>>);
+
+impl FileToTableMappings {
+    fn get_or_create(
+        &self,
+        table: &ListingTable,
+        physical_schema: &SchemaRef,
+    ) -> Arc<FileToTableMapping> {
+        let mut mappings = self.0.lock().expect("mappings lock poisoned");
+        if let Some(mapping) = mappings.get(physical_schema) {
+            return Arc::clone(mapping);
+        }
+        let factory: &dyn PhysicalExprAdapterFactory = match &table.expr_adapter_factory {
+            Some(factory) => factory.as_ref(),
+            None => &DefaultPhysicalExprAdapterFactory,
+        };
+        let mapping = Arc::new(FileToTableMapping::new(
+            factory,
+            &table.file_schema,
+            physical_schema,
+        ));
+        mappings.insert(Arc::clone(physical_schema), Arc::clone(&mapping));
+        mapping
     }
 }
 
