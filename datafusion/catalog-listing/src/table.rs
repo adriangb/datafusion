@@ -1269,7 +1269,7 @@ impl ListingTable {
             if let Some(schema) = cached.physical_schema_if_valid(meta, fingerprint) {
                 let mapping = mappings.get_or_create(self, schema);
                 return Ok((
-                    Arc::new(mapping.map_statistics(&cached.statistics)),
+                    mapping.map_statistics(&cached.statistics),
                     cached
                         .ordering
                         .as_ref()
@@ -1298,14 +1298,15 @@ impl ListingTable {
             .await?
         {
             let mapping = mappings.get_or_create(self, &file_meta.schema);
+            let statistics = Arc::new(file_meta.statistics);
             let result = (
-                Arc::new(mapping.map_statistics(&file_meta.statistics)),
+                mapping.map_statistics(&statistics),
                 file_meta
                     .ordering
                     .as_ref()
                     .and_then(|o| mapping.map_ordering(o)),
             );
-            let entry = new_entry(Arc::new(file_meta.statistics), file_meta.ordering)
+            let entry = new_entry(statistics, file_meta.ordering)
                 // Files with equal schemas share the allocation held by the mapping.
                 .with_physical_schema(Arc::clone(mapping.physical_file_schema()));
             (entry, result)
@@ -1344,7 +1345,15 @@ impl ListingTable {
 
 /// The mappings used by one scan, one for each distinct file schema.
 #[derive(Default)]
-struct FileToTableMappings(Mutex<HashMap<SchemaRef, Arc<FileToTableMapping>>>);
+struct FileToTableMappings(Mutex<MappingsBySchema>);
+
+#[derive(Default)]
+struct MappingsBySchema {
+    /// Keyed by the address of a schema, to avoid hashing a whole schema for each
+    /// file. The value keeps that schema alive, so its address stays unique.
+    by_address: HashMap<usize, (SchemaRef, Arc<FileToTableMapping>)>,
+    by_schema: HashMap<SchemaRef, Arc<FileToTableMapping>>,
+}
 
 impl FileToTableMappings {
     fn get_or_create(
@@ -1352,21 +1361,40 @@ impl FileToTableMappings {
         table: &ListingTable,
         physical_schema: &SchemaRef,
     ) -> Arc<FileToTableMapping> {
+        let address = Arc::as_ptr(physical_schema) as usize;
         let mut mappings = self.0.lock().expect("mappings lock poisoned");
-        if let Some(mapping) = mappings.get(physical_schema) {
+        if let Some((_, mapping)) = mappings.by_address.get(&address) {
             return Arc::clone(mapping);
         }
+        let mapping = match mappings.by_schema.get(physical_schema) {
+            Some(mapping) => Arc::clone(mapping),
+            None => {
+                let mapping = Self::create(table, physical_schema);
+                mappings
+                    .by_schema
+                    .insert(Arc::clone(physical_schema), Arc::clone(&mapping));
+                mapping
+            }
+        };
+        mappings
+            .by_address
+            .insert(address, (Arc::clone(physical_schema), Arc::clone(&mapping)));
+        mapping
+    }
+
+    fn create(
+        table: &ListingTable,
+        physical_schema: &SchemaRef,
+    ) -> Arc<FileToTableMapping> {
         let factory: &dyn PhysicalExprAdapterFactory = match &table.expr_adapter_factory {
             Some(factory) => factory.as_ref(),
             None => &DefaultPhysicalExprAdapterFactory,
         };
-        let mapping = Arc::new(FileToTableMapping::new(
+        Arc::new(FileToTableMapping::new(
             factory,
             &table.file_schema,
             physical_schema,
-        ));
-        mappings.insert(Arc::clone(physical_schema), Arc::clone(&mapping));
-        mapping
+        ))
     }
 }
 

@@ -189,6 +189,12 @@ pub trait PhysicalExprAdapter: Send + Sync + std::fmt::Debug {
     /// Returns:
     /// - `Arc<dyn PhysicalExpr>`: The rewritten physical expression that can be evaluated against the physical schema.
     ///
+    /// Rewriting an expression must give the same values as rewriting each column
+    /// inside it. Planning relies on this: it rewrites single columns to derive the
+    /// statistics and ordering of the table columns, see [`FileToTableMapping`].
+    ///
+    /// [`FileToTableMapping`]: crate::FileToTableMapping
+    ///
     /// See Also:
     /// - [`replace_columns_with_literals`]: for replacing partition column references with their literal values.
     fn rewrite(&self, expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>>;

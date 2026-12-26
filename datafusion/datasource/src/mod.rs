@@ -135,6 +135,14 @@ pub struct PartitionedFile {
     /// DataFusion relies on these statistics for planning (in particular to sort file groups),
     /// so if they are incorrect, incorrect answers may result.
     ///
+    /// They describe the values that the scan returns, after the
+    /// [`PhysicalExprAdapter`] adapts the file to the table. Use
+    /// [`FileToTableMapping`] to derive them from the statistics of the columns
+    /// stored in the file.
+    ///
+    /// [`PhysicalExprAdapter`]: datafusion_physical_expr_adapter::PhysicalExprAdapter
+    /// [`FileToTableMapping`]: datafusion_physical_expr_adapter::FileToTableMapping
+    ///
     /// These statistics cover the full table schema: file columns plus partition columns.
     /// When set via [`Self::with_statistics`], partition column statistics are automatically
     /// computed from [`Self::partition_values`] with exact min/max/null_count/distinct_count.
@@ -148,6 +156,9 @@ pub struct PartitionedFile {
     /// When available, this is typically inferred from file-level metadata exposed by the
     /// underlying format (for example, Parquet `sorting_columns`), but it may also be set
     /// explicitly via [`Self::with_ordering`].
+    ///
+    /// Like [`Self::statistics`], this describes the table columns, not the
+    /// columns stored in the file.
     pub ordering: Option<LexOrdering>,
     /// User-defined per-file metadata, keyed by Rust type. Multiple
     /// independent components can each attach their own data here without

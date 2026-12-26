@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
+use datafusion_common::stats::Precision;
 use datafusion_common::{ColumnStatistics, Statistics};
 use datafusion_physical_expr::equivalence::EquivalenceProperties;
 use datafusion_physical_expr::expressions::Column;
@@ -55,7 +56,7 @@ use crate::PhysicalExprAdapterFactory;
 ///         ColumnStatistics::new_unknown()
 ///             .with_max_value(Precision::Exact(ScalarValue::Int32(Some(7)))),
 ///     );
-/// let statistics = mapping.map_statistics(&file_statistics);
+/// let statistics = mapping.map_statistics(&Arc::new(file_statistics));
 /// // `b` is missing from the file, so all of its values are NULL.
 /// assert_eq!(statistics.column_statistics[0].null_count, Precision::Exact(3));
 /// assert_eq!(
@@ -77,6 +78,8 @@ pub struct FileToTableMapping {
     known: Vec<bool>,
     /// `None` if some column is not known.
     ordering_mapping: Option<ProjectionMapping>,
+    /// The table columns are the stored columns, in the same order.
+    is_identity: bool,
 }
 
 impl FileToTableMapping {
@@ -129,12 +132,24 @@ impl FileToTableMapping {
                 .ok()
             })
             .flatten();
+        let is_identity = exprs.len() == physical_file_schema.fields().len()
+            && exprs
+                .iter()
+                .zip(&known)
+                .enumerate()
+                .all(|(index, (e, known))| {
+                    *known
+                        && e.expr
+                            .downcast_ref::<Column>()
+                            .is_some_and(|column| column.index() == index)
+                });
         Self {
             logical_file_schema: Arc::clone(logical_file_schema),
             physical_file_schema: Arc::clone(physical_file_schema),
             exprs: ProjectionExprs::new(exprs),
             known,
             ordering_mapping,
+            is_identity,
         }
     }
 
@@ -148,26 +163,37 @@ impl FileToTableMapping {
     ///
     /// The number of rows does not change, because an adapter maps each stored
     /// row to one table row.
-    pub fn map_statistics(&self, statistics: &Statistics) -> Statistics {
+    pub fn map_statistics(&self, statistics: &Arc<Statistics>) -> Arc<Statistics> {
+        if self.is_identity {
+            return Arc::clone(statistics);
+        }
         let Ok(mut mapped) = self.exprs.project_statistics_with_input_schema(
-            statistics.clone(),
+            Statistics::clone(statistics),
             &self.physical_file_schema,
             &self.logical_file_schema,
         ) else {
-            return Statistics::new_unknown(&self.logical_file_schema)
-                .with_num_rows(statistics.num_rows);
+            return Arc::new(
+                Statistics::new_unknown(&self.logical_file_schema)
+                    .with_num_rows(statistics.num_rows),
+            );
         };
+        // The projection derives an exact size from the file columns alone. That is
+        // not the size of the table rows, which also have the partition columns.
+        mapped.total_byte_size = Precision::Absent;
         for (column, known) in mapped.column_statistics.iter_mut().zip(&self.known) {
             if !known {
                 *column = ColumnStatistics::new_unknown();
             }
         }
-        mapped
+        Arc::new(mapped)
     }
 
     /// Returns the ordering of the table rows, given the ordering of the stored
     /// rows. Returns `None` if the table columns do not keep any of it.
     pub fn map_ordering(&self, ordering: &LexOrdering) -> Option<LexOrdering> {
+        if self.is_identity {
+            return Some(ordering.clone());
+        }
         EquivalenceProperties::new_with_orderings(
             Arc::clone(&self.physical_file_schema),
             [ordering.clone()],

@@ -2465,7 +2465,7 @@ mod tests {
     }
 
     #[test]
-    fn ordering_inference_respects_expression_adapters() -> Result<()> {
+    fn ordering_inference_does_not_depend_on_expression_adapters() -> Result<()> {
         use datafusion_physical_expr::expressions::lit;
         use datafusion_physical_expr_adapter::{
             DefaultPhysicalExprAdapterFactory, PhysicalExprAdapter,
@@ -2505,11 +2505,7 @@ mod tests {
             Arc::new(DefaultPhysicalExprAdapterFactory);
         let custom_factory: Arc<dyn PhysicalExprAdapterFactory> =
             Arc::new(CustomAdapterFactory);
-        for (factory, expected) in [
-            (None, true),
-            (Some(default_factory), true),
-            (Some(custom_factory), false),
-        ] {
+        for factory in [None, Some(default_factory), Some(custom_factory)] {
             let config = FileScanConfigBuilder::new(
                 ObjectStoreUrl::local_filesystem(),
                 Arc::new(MockSource::new(Arc::clone(&schema))),
@@ -2522,9 +2518,8 @@ mod tests {
             .with_statistics(statistics.clone())
             .with_expr_adapter(factory)
             .build();
-            assert_eq!(
+            assert!(
                 config.eq_properties().ordering_satisfy(required.clone())?,
-                expected,
                 "adapter: {:?}",
                 config.expr_adapter_factory,
             );

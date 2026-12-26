@@ -341,30 +341,24 @@ query TT
 EXPLAIN ANALYZE SELECT MIN(a) FROM agg_dyn_single;
 ----
 Plan with Metrics
-01)AggregateExec: mode=Final, gby=[], aggr=[min(agg_dyn_single.a)], metrics=[]
-02)--CoalescePartitionsExec, metrics=[]
-03)----AggregateExec: mode=Partial, gby=[], aggr=[min(agg_dyn_single.a)], metrics=[]
-04)------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/push_down_filter_regression/agg_dyn_single/file_0.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/push_down_filter_regression/agg_dyn_single/file_1.parquet]]}, projection=[a], file_type=parquet, predicate=DynamicFilter [ a@0 < 1 ], dynamic_rg_pruning=eligible, pruning_predicate=a_null_count@1 != row_count@2 AND a_min@0 < 1, required_guarantees=[], metrics=[]
+01)ProjectionExec: expr=[1 as min(agg_dyn_single.a)], metrics=[]
+02)--PlaceholderRowExec, metrics=[]
 
 # MAX(a) -> DynamicFilter [ a > 8 ]
 query TT
 EXPLAIN ANALYZE SELECT MAX(a) FROM agg_dyn_single;
 ----
 Plan with Metrics
-01)AggregateExec: mode=Final, gby=[], aggr=[max(agg_dyn_single.a)], metrics=[]
-02)--CoalescePartitionsExec, metrics=[]
-03)----AggregateExec: mode=Partial, gby=[], aggr=[max(agg_dyn_single.a)], metrics=[]
-04)------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/push_down_filter_regression/agg_dyn_single/file_0.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/push_down_filter_regression/agg_dyn_single/file_1.parquet]]}, projection=[a], file_type=parquet, predicate=DynamicFilter [ a@0 > 8 ], dynamic_rg_pruning=eligible, pruning_predicate=a_null_count@1 != row_count@2 AND a_max@0 > 8, required_guarantees=[], metrics=[]
+01)ProjectionExec: expr=[8 as max(agg_dyn_single.a)], metrics=[]
+02)--PlaceholderRowExec, metrics=[]
 
 # MIN(a), MAX(a) -> DynamicFilter [ a < 1 OR a > 8 ]
 query TT
 EXPLAIN ANALYZE SELECT MIN(a), MAX(a) FROM agg_dyn_single;
 ----
 Plan with Metrics
-01)AggregateExec: mode=Final, gby=[], aggr=[min(agg_dyn_single.a), max(agg_dyn_single.a)], metrics=[]
-02)--CoalescePartitionsExec, metrics=[]
-03)----AggregateExec: mode=Partial, gby=[], aggr=[min(agg_dyn_single.a), max(agg_dyn_single.a)], metrics=[]
-04)------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/push_down_filter_regression/agg_dyn_single/file_0.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/push_down_filter_regression/agg_dyn_single/file_1.parquet]]}, projection=[a], file_type=parquet, predicate=DynamicFilter [ a@0 < 1 OR a@0 > 8 ], dynamic_rg_pruning=eligible, pruning_predicate=a_null_count@1 != row_count@2 AND a_min@0 < 1 OR a_null_count@1 != row_count@2 AND a_max@3 > 8, required_guarantees=[], metrics=[]
+01)ProjectionExec: expr=[1 as min(agg_dyn_single.a), 8 as max(agg_dyn_single.a)], metrics=[]
+02)--PlaceholderRowExec, metrics=[]
 
 # MIN(a+1) -> no dynamic filter (expression input is not a plain column)
 query TT
@@ -405,10 +399,8 @@ query TT
 EXPLAIN ANALYZE SELECT MIN(a), MAX(b) FROM agg_dyn_two_col;
 ----
 Plan with Metrics
-01)AggregateExec: mode=Final, gby=[], aggr=[min(agg_dyn_two_col.a), max(agg_dyn_two_col.b)], metrics=[]
-02)--CoalescePartitionsExec, metrics=[]
-03)----AggregateExec: mode=Partial, gby=[], aggr=[min(agg_dyn_two_col.a), max(agg_dyn_two_col.b)], metrics=[]
-04)------DataSourceExec: file_groups={2 groups: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/push_down_filter_regression/agg_dyn_two_col/file_0.parquet], [WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/push_down_filter_regression/agg_dyn_two_col/file_1.parquet]]}, projection=[a, b], file_type=parquet, predicate=DynamicFilter [ a@0 < 1 OR b@1 > 9 ], dynamic_rg_pruning=eligible, pruning_predicate=a_null_count@1 != row_count@2 AND a_min@0 < 1 OR b_null_count@4 != row_count@2 AND b_max@3 > 9, required_guarantees=[], metrics=[]
+01)ProjectionExec: expr=[1 as min(agg_dyn_two_col.a), 9 as max(agg_dyn_two_col.b)], metrics=[]
+02)--PlaceholderRowExec, metrics=[]
 
 statement ok
 drop table agg_dyn_two_col;

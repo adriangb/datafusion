@@ -27,7 +27,7 @@ use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_sink_config::FileSinkConfig;
 
 use datafusion_datasource::file_format::{
-    FileFormat, FileFormatFactory, PhysicalFileMeta, ensure_unique_field_names,
+    FileFormat, FileFormatFactory, FileMeta, PhysicalFileMeta, ensure_unique_field_names,
 };
 
 use datafusion_common::Statistics;
@@ -47,6 +47,9 @@ use datafusion_datasource::write::get_writer_schema;
 use datafusion_execution::cache::cache_manager::FileMetadataCache;
 use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_expr::dml::InsertOp;
+use datafusion_physical_expr_adapter::{
+    DefaultPhysicalExprAdapterFactory, FileToTableMapping,
+};
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, LexRequirement};
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_session::Session;
@@ -420,32 +423,6 @@ fn file_metadata_cache(
     Some((runtime_env.cache_manager.get_file_metadata_cache(), url))
 }
 
-/// Fetch the footer of `object` and compute its statistics and ordering for
-/// [`ParquetFormat::infer_stats_and_ordering`].
-async fn fetch_stats_and_ordering(
-    store: &dyn ObjectStore,
-    object: &ObjectMeta,
-    metadata_size_hint: Option<usize>,
-    file_decryption_properties: Option<Arc<FileDecryptionProperties>>,
-    file_metadata_cache: Option<(Arc<FileMetadataCache>, ObjectStoreUrl)>,
-    table_schema: &SchemaRef,
-) -> Result<datafusion_datasource::file_format::FileMeta> {
-    let metadata = DFParquetMetadata::new(store, object)
-        .with_metadata_size_hint(metadata_size_hint)
-        .with_decryption_properties(file_decryption_properties)
-        .with_file_metadata_cache(file_metadata_cache)
-        .fetch_metadata()
-        .await?;
-    let statistics =
-        DFParquetMetadata::statistics_from_parquet_metadata(&metadata, table_schema)?;
-    let ordering =
-        crate::metadata::ordering_from_parquet_metadata(&metadata, table_schema)?;
-    Ok(
-        datafusion_datasource::file_format::FileMeta::new(statistics)
-            .with_ordering(ordering),
-    )
-}
-
 /// Decoding a footer and converting its statistics is CPU bound and grows with
 /// the number of columns. Callers such as `ListingTable` do this for many files
 /// concurrently from a single planning task, so run it in its own task to spread
@@ -468,6 +445,53 @@ async fn spawn_metadata_task<T: Send + 'static>(
         // together with the other files (for example in `ListingTable`'s
         // `buffer_unordered`).
         _ => fetch.await,
+    }
+}
+
+impl ParquetFormat {
+    /// Derives everything from one fetch of the footer.
+    async fn fetch_physical_file_meta(
+        &self,
+        state: &dyn Session,
+        store: &Arc<dyn ObjectStore>,
+        table_schema: SchemaRef,
+        object: &ObjectMeta,
+    ) -> Result<PhysicalFileMeta> {
+        let file_decryption_properties =
+            get_file_decryption_properties(state, &self.options, &object.location)
+                .await?;
+        let file_metadata_cache = file_metadata_cache(state, store);
+        let metadata_size_hint = self.metadata_size_hint();
+        let options = &self.options.global;
+        let coerce_int96 = self.coerce_int96().map(arrow::datatypes::TimeUnit::from);
+        let coerce_int96_tz = options
+            .coerce_int96_tz
+            .as_ref()
+            .map(|tz| Arc::<str>::from(tz.as_str()));
+        let enable_rle_to_dictionary = options.enable_rle_to_dictionary;
+        let max_distinct_values = options.dictionary_read_max_distinct_values;
+
+        let store = Arc::clone(store);
+        let object = object.clone();
+        let fetch = async move {
+            let reader = DFParquetMetadata::new(store.as_ref(), &object)
+                .with_metadata_size_hint(metadata_size_hint)
+                .with_decryption_properties(file_decryption_properties)
+                .with_file_metadata_cache(file_metadata_cache)
+                .with_coerce_int96(coerce_int96)
+                .with_coerce_int96_tz(coerce_int96_tz)
+                .with_enable_rle_to_dictionary(enable_rle_to_dictionary)
+                .with_dictionary_read_max_distinct_values(max_distinct_values);
+            let metadata = reader.fetch_metadata().await?;
+            let schema = Arc::new(reader.physical_schema(&metadata, &table_schema)?);
+            let statistics = DFParquetMetadata::statistics_with_physical_schema(
+                &metadata, &schema, &schema,
+            )?;
+            let ordering =
+                crate::metadata::ordering_from_parquet_metadata(&metadata, &schema)?;
+            Ok(PhysicalFileMeta::new(schema, statistics).with_ordering(ordering))
+        };
+        spawn_metadata_task(fetch).await
     }
 }
 
@@ -630,15 +654,9 @@ impl FileFormat for ParquetFormat {
         table_schema: SchemaRef,
         object: &ObjectMeta,
     ) -> Result<Statistics> {
-        let file_decryption_properties =
-            get_file_decryption_properties(state, &self.options, &object.location)
-                .await?;
-        DFParquetMetadata::new(store, object)
-            .with_metadata_size_hint(self.metadata_size_hint())
-            .with_decryption_properties(file_decryption_properties)
-            .with_file_metadata_cache(file_metadata_cache(state, store))
-            .fetch_statistics(&table_schema)
+        self.infer_stats_and_ordering(state, store, table_schema, object)
             .await
+            .map(|meta| meta.statistics)
     }
 
     async fn infer_ordering(
@@ -648,45 +666,32 @@ impl FileFormat for ParquetFormat {
         table_schema: SchemaRef,
         object: &ObjectMeta,
     ) -> Result<Option<LexOrdering>> {
-        let file_decryption_properties =
-            get_file_decryption_properties(state, &self.options, &object.location)
-                .await?;
-        let metadata = DFParquetMetadata::new(store, object)
-            .with_metadata_size_hint(self.metadata_size_hint())
-            .with_decryption_properties(file_decryption_properties)
-            .with_file_metadata_cache(file_metadata_cache(state, store))
-            .fetch_metadata()
-            .await?;
-        crate::metadata::ordering_from_parquet_metadata(&metadata, &table_schema)
+        self.infer_stats_and_ordering(state, store, table_schema, object)
+            .await
+            .map(|meta| meta.ordering)
     }
 
+    /// Describes the table columns as [`DefaultPhysicalExprAdapterFactory`] reads
+    /// them. Use [`Self::infer_physical_file_meta`] with a [`FileToTableMapping`]
+    /// if the scan uses another adapter.
     async fn infer_stats_and_ordering(
         &self,
         state: &dyn Session,
         store: &Arc<dyn ObjectStore>,
         table_schema: SchemaRef,
         object: &ObjectMeta,
-    ) -> Result<datafusion_datasource::file_format::FileMeta> {
-        let file_decryption_properties =
-            get_file_decryption_properties(state, &self.options, &object.location)
-                .await?;
-        let file_metadata_cache = file_metadata_cache(state, store);
-        let metadata_size_hint = self.metadata_size_hint();
-
-        let store = Arc::clone(store);
-        let object = object.clone();
-        let fetch = async move {
-            fetch_stats_and_ordering(
-                store.as_ref(),
-                &object,
-                metadata_size_hint,
-                file_decryption_properties,
-                file_metadata_cache,
-                &table_schema,
-            )
-            .await
-        };
-        spawn_metadata_task(fetch).await
+    ) -> Result<FileMeta> {
+        let meta = self
+            .fetch_physical_file_meta(state, store, Arc::clone(&table_schema), object)
+            .await?;
+        let mapping = FileToTableMapping::new(
+            &DefaultPhysicalExprAdapterFactory,
+            &table_schema,
+            &meta.schema,
+        );
+        let statistics = mapping.map_statistics(&Arc::new(meta.statistics));
+        let ordering = meta.ordering.and_then(|o| mapping.map_ordering(&o));
+        Ok(FileMeta::new(Arc::unwrap_or_clone(statistics)).with_ordering(ordering))
     }
 
     async fn infer_physical_file_meta(
@@ -696,41 +701,9 @@ impl FileFormat for ParquetFormat {
         table_schema: SchemaRef,
         object: &ObjectMeta,
     ) -> Result<Option<PhysicalFileMeta>> {
-        let file_decryption_properties =
-            get_file_decryption_properties(state, &self.options, &object.location)
-                .await?;
-        let file_metadata_cache = file_metadata_cache(state, store);
-        let metadata_size_hint = self.metadata_size_hint();
-        let options = &self.options.global;
-        let coerce_int96 = self.coerce_int96().map(arrow::datatypes::TimeUnit::from);
-        let coerce_int96_tz = options
-            .coerce_int96_tz
-            .as_ref()
-            .map(|tz| Arc::<str>::from(tz.as_str()));
-        let enable_rle_to_dictionary = options.enable_rle_to_dictionary;
-        let max_distinct_values = options.dictionary_read_max_distinct_values;
-
-        let store = Arc::clone(store);
-        let object = object.clone();
-        let fetch = async move {
-            let reader = DFParquetMetadata::new(store.as_ref(), &object)
-                .with_metadata_size_hint(metadata_size_hint)
-                .with_decryption_properties(file_decryption_properties)
-                .with_file_metadata_cache(file_metadata_cache)
-                .with_coerce_int96(coerce_int96)
-                .with_coerce_int96_tz(coerce_int96_tz)
-                .with_enable_rle_to_dictionary(enable_rle_to_dictionary)
-                .with_dictionary_read_max_distinct_values(max_distinct_values);
-            let metadata = reader.fetch_metadata().await?;
-            let schema = Arc::new(reader.physical_schema(&metadata, &table_schema)?);
-            let statistics = DFParquetMetadata::statistics_with_physical_schema(
-                &metadata, &schema, &schema,
-            )?;
-            let ordering =
-                crate::metadata::ordering_from_parquet_metadata(&metadata, &schema)?;
-            Ok(PhysicalFileMeta::new(schema, statistics).with_ordering(ordering))
-        };
-        spawn_metadata_task(fetch).await.map(Some)
+        self.fetch_physical_file_meta(state, store, table_schema, object)
+            .await
+            .map(Some)
     }
 
     async fn create_physical_plan(

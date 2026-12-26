@@ -8,8 +8,7 @@
 use crate::file_format::ObjectStoreFetch;
 use crate::leaf_resolver::LeafResolver;
 use crate::schema_coercion::{
-    apply_file_schema_type_coercions_with_rle, dictionary_reads_enabled,
-    promote_dictionary_columns,
+    dictionary_reads_enabled, promote_dictionary_columns, reader_file_schema,
 };
 use crate::{Int96Coercer, apply_file_schema_type_coercions};
 use arrow::array::{Array, ArrayRef, BooleanArray};
@@ -661,31 +660,26 @@ impl<'a> DFParquetMetadata<'a> {
         table_schema: &Schema,
     ) -> Result<Schema> {
         let file_metadata = metadata.file_metadata();
-        let mut schema = parquet_to_arrow_schema(
+        let schema = parquet_to_arrow_schema(
             file_metadata.schema_descr(),
             file_metadata.key_value_metadata(),
         )?;
-        if let Some(coerced) = apply_file_schema_type_coercions_with_rle(
+        Ok(reader_file_schema(
             table_schema,
             &schema,
+            file_metadata.schema_descr(),
             dictionary_reads_enabled(
                 self.enable_rle_to_dictionary,
                 self.dictionary_read_max_distinct_values,
             ),
-        ) {
-            schema = coerced;
-        }
-        if let Some(time_unit) = &self.coerce_int96
-            && let Some(coerced) =
-                Int96Coercer::new(file_metadata.schema_descr(), &schema, time_unit)
-                    .with_timezone(self.coerce_int96_tz.clone())
-                    .coerce()
-        {
-            schema = coerced;
-        }
-        Ok(schema)
+            self.coerce_int96.as_ref(),
+            self.coerce_int96_tz.as_ref(),
+        )
+        .unwrap_or(schema))
     }
 
+    /// Like [`Self::statistics_from_parquet_metadata`], for a known schema of the
+    /// columns in the file.
     pub(crate) fn statistics_with_physical_schema(
         metadata: &ParquetMetaData,
         logical_file_schema: &SchemaRef,

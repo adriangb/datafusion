@@ -514,9 +514,7 @@ EXPLAIN SELECT a FROM cast_bounds ORDER BY a ASC;
 logical_plan
 01)Sort: cast_bounds.a ASC NULLS LAST
 02)--TableScan: cast_bounds projection=[a]
-physical_plan
-01)SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[false]
-02)--DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics/cast_bounds/1.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics/cast_bounds/2.parquet]]}, projection=[a], file_type=parquet, sort_order_for_reorder=[a@0 ASC NULLS LAST]
+physical_plan DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics/cast_bounds/2.parquet, WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/parquet_sorted_statistics/cast_bounds/1.parquet]]}, projection=[a], output_ordering=[a@0 ASC NULLS LAST], file_type=parquet
 
 query I
 SELECT a FROM cast_bounds ORDER BY a ASC;
@@ -843,3 +841,44 @@ reset datafusion.execution.collect_statistics;
 
 statement ok
 reset datafusion.execution.split_file_groups_by_statistics;
+
+##########
+# The ordering of a file must describe the table columns, not the stored columns
+# https://github.com/apache/datafusion/issues/28707
+##########
+
+query I
+COPY (SELECT * FROM (VALUES (2, 1), (10, 0)) v(a, b) ORDER BY a, b)
+TO 'test_files/scratch/parquet_sorted_statistics/order_by_type/1.parquet'
+STORED AS PARQUET;
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE order_by_type (a VARCHAR, b INT)
+STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_sorted_statistics/order_by_type/';
+
+query TI
+SELECT a, b FROM order_by_type ORDER BY a;
+----
+10 0
+2 1
+
+# The table does not declare the first sorting column of the file
+statement ok
+CREATE EXTERNAL TABLE order_by_second_key (b INT)
+STORED AS PARQUET
+LOCATION 'test_files/scratch/parquet_sorted_statistics/order_by_type/';
+
+query I
+SELECT b FROM order_by_second_key ORDER BY b;
+----
+0
+1
+
+statement ok
+DROP TABLE order_by_type;
+
+statement ok
+DROP TABLE order_by_second_key;

@@ -181,9 +181,12 @@ impl DFHeapSize for CachedFileMetadata {
             + self.meta.e_tag.heap_size(ctx)
             + self.meta.location.as_ref().heap_size(ctx)
             + self.statistics.heap_size(ctx)
+            // Counted in full for each file, although files can share a schema.
+            + self.physical_schema.as_ref().map_or(0, |schema| {
+                schema.fields.heap_size(ctx) + schema.metadata.heap_size(ctx)
+            })
         // Do not deep-count `schema_fingerprint`: each ListingTable shares one
-        // fingerprint across all cached files. `physical_schema` is likewise
-        // shared by the files of a scan that have the same schema.
+        // fingerprint across all cached files.
         //TODO add ordering once LexOrdering/PhysicalExpr implements DFHeapSize
     }
 }

@@ -25,9 +25,8 @@ use crate::push_decoder::{
 };
 use crate::row_group_filter::{RowGroupAccessPlanFilter, row_group_in_range};
 use crate::{
-    Int96Coercer, ParquetAccessPlan, ParquetFileMetrics, ParquetFileReaderFactory,
-    ParquetRowSelection, ParquetVirtualColumn, RowGroupAccess,
-    schema_coercion::apply_file_schema_type_coercions_with_rle,
+    ParquetAccessPlan, ParquetFileMetrics, ParquetFileReaderFactory, ParquetRowSelection,
+    ParquetVirtualColumn, RowGroupAccess, schema_coercion::reader_file_schema,
 };
 use arrow::array::RecordBatch;
 use arrow::datatypes::DataType;
@@ -1119,26 +1118,15 @@ impl MetadataLoadedParquetOpen {
         // desired schema (for example if we want to instruct the parquet
         // reader to read strings using Utf8View instead). Update if necessary
         let mut metadata_dirty = false;
-        if let Some(merged) = apply_file_schema_type_coercions_with_rle(
+        if let Some(coerced) = reader_file_schema(
             &prepared.logical_file_schema,
             &physical_file_schema,
+            reader_metadata.parquet_schema(),
             prepared.enable_rle_to_dictionary,
+            prepared.coerce_int96.as_ref(),
+            prepared.coerce_int96_tz.as_ref(),
         ) {
-            physical_file_schema = Arc::new(merged);
-            options = options.with_schema(Arc::clone(&physical_file_schema));
-            metadata_dirty = true;
-        }
-
-        if let Some(ref coerce) = prepared.coerce_int96
-            && let Some(merged) = Int96Coercer::new(
-                reader_metadata.parquet_schema(),
-                &physical_file_schema,
-                coerce,
-            )
-            .with_timezone(prepared.coerce_int96_tz.clone())
-            .coerce()
-        {
-            physical_file_schema = Arc::new(merged);
+            physical_file_schema = Arc::new(coerced);
             options = options.with_schema(Arc::clone(&physical_file_schema));
             metadata_dirty = true;
         }

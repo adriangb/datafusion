@@ -90,6 +90,35 @@ pub(crate) fn apply_file_schema_type_coercions_with_rle(
     ))
 }
 
+/// The schema with which a scan of a table reads a file, given the `file_schema`
+/// from the footer. Returns `None` if it is `file_schema` itself.
+///
+/// The opener and the statistics inferred for planning must agree on it.
+pub(crate) fn reader_file_schema(
+    table_schema: &Schema,
+    file_schema: &Schema,
+    parquet_schema: &SchemaDescriptor,
+    enable_rle_to_dictionary: bool,
+    coerce_int96: Option<&TimeUnit>,
+    coerce_int96_tz: Option<&Arc<str>>,
+) -> Option<Schema> {
+    let coerced = apply_file_schema_type_coercions_with_rle(
+        table_schema,
+        file_schema,
+        enable_rle_to_dictionary,
+    );
+    let int96_coerced = coerce_int96.and_then(|time_unit| {
+        Int96Coercer::new(
+            parquet_schema,
+            coerced.as_ref().unwrap_or(file_schema),
+            time_unit,
+        )
+        .with_timezone(coerce_int96_tz.cloned())
+        .coerce()
+    });
+    int96_coerced.or(coerced)
+}
+
 /// Coerce `file_fields` towards `table_fields`, matching fields by name.
 ///
 /// File fields with no counterpart in `table_fields` are kept unchanged and

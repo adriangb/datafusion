@@ -143,6 +143,14 @@ impl Files {
             .with_collect_statistics(collect_statistics);
         let ctx = SessionContext::new_with_config(config);
         let url = ListingTableUrl::parse("memory:///").unwrap();
+        // Row group pruning hides wrong file statistics or repeats their effect.
+        ctx.state_ref()
+            .write()
+            .config_mut()
+            .options_mut()
+            .execution
+            .parquet
+            .pruning = false;
         ctx.register_object_store(url.object_store().as_ref(), Arc::clone(&self.store));
         ctx
     }
@@ -408,6 +416,28 @@ async fn lossy_cast_of_leading_sort_key() {
         ],
     )
     .await;
+}
+
+/// Several sorted files can only be concatenated if their mapped ranges are in order.
+#[tokio::test]
+async fn sorted_files() {
+    let files = Files::new(
+        vec![
+            record_batch!(("x", Int64, [1, 2])).unwrap(),
+            record_batch!(("x", Int32, [5, 10])).unwrap(),
+            record_batch!(("x", Int64, [20, 100])).unwrap(),
+        ],
+        &[0],
+    )
+    .await;
+    for (adapter, data_type) in [
+        (Adapter::Unset, DataType::Int64),
+        (Adapter::Negate, DataType::Int64),
+        (Adapter::Unset, DataType::Utf8),
+    ] {
+        assert_statistics_keep_results(&files, adapter, &[("x", data_type)], X_QUERIES)
+            .await;
+    }
 }
 
 /// The table does not have the first sorting column of the file.
