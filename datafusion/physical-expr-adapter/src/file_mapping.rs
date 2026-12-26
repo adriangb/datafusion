@@ -7,10 +7,9 @@
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
-use datafusion_common::stats::Precision;
 use datafusion_common::{ColumnStatistics, Statistics};
 use datafusion_physical_expr::equivalence::EquivalenceProperties;
-use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_expr::expressions::{CastExpr, Column};
 use datafusion_physical_expr::projection::{
     ProjectionExpr, ProjectionExprs, ProjectionMapping,
 };
@@ -139,9 +138,8 @@ impl FileToTableMapping {
                 .enumerate()
                 .all(|(index, (e, known))| {
                     *known
-                        && e.expr
-                            .downcast_ref::<Column>()
-                            .is_some_and(|column| column.index() == index)
+                        && e.alias == *physical_file_schema.field(index).name()
+                        && is_unchanged_column(&e.expr, index, physical_file_schema)
                 });
         Self {
             logical_file_schema: Arc::clone(logical_file_schema),
@@ -179,7 +177,7 @@ impl FileToTableMapping {
         };
         // The projection derives an exact size from the file columns alone. That is
         // not the size of the table rows, which also have the partition columns.
-        mapped.total_byte_size = Precision::Absent;
+        mapped.total_byte_size = statistics.total_byte_size.to_inexact();
         for (column, known) in mapped.column_statistics.iter_mut().zip(&self.known) {
             if !known {
                 *column = ColumnStatistics::new_unknown();
@@ -204,4 +202,25 @@ impl FileToTableMapping {
         )
         .output_ordering()
     }
+}
+
+/// Whether `expr` returns the values of the stored column `index`. The default
+/// adapter casts a column to its own type if only the nullability or the metadata
+/// of the field differs.
+fn is_unchanged_column(
+    expr: &Arc<dyn PhysicalExpr>,
+    index: usize,
+    physical_file_schema: &SchemaRef,
+) -> bool {
+    let column = match expr.downcast_ref::<CastExpr>() {
+        Some(cast)
+            if cast.cast_type() == physical_file_schema.field(index).data_type() =>
+        {
+            cast.expr()
+        }
+        _ => expr,
+    };
+    column
+        .downcast_ref::<Column>()
+        .is_some_and(|column| column.index() == index)
 }

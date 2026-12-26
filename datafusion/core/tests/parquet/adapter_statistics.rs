@@ -42,6 +42,8 @@ enum Adapter {
     Negate,
     /// Reads column `a` from the stored column `b`, and the reverse.
     Swap,
+    /// Reads column `renamed` from the stored column `a`.
+    Rename,
     /// Fails for the column `bad`.
     Fail,
 }
@@ -81,6 +83,9 @@ impl PhysicalExprAdapter for TestAdapter {
                 }
                 (Adapter::Swap, "a") => Transformed::yes(Arc::new(Column::new("b", 1))),
                 (Adapter::Swap, "b") => Transformed::yes(Arc::new(Column::new("a", 0))),
+                (Adapter::Rename, "renamed") => {
+                    Transformed::yes(Arc::new(Column::new("a", 0)))
+                }
                 (Adapter::Fail, "bad") => return exec_err!("cannot read bad"),
                 _ => Transformed::no(e),
             })
@@ -564,4 +569,16 @@ async fn mapped_statistics_are_used() {
     let sql = "SELECT a FROM t WHERE a < 5";
     assert!(rows(&ctx, sql).await.is_empty());
     assert!(!plan(&ctx, sql).await.contains("DataSourceExec"));
+}
+
+/// A column with another name in the file keeps its ordering.
+#[tokio::test]
+async fn renamed_column_keeps_ordering() {
+    let files =
+        Files::new(vec![record_batch!(("a", Int64, [1, 2])).unwrap()], &[0]).await;
+    let ctx = files.context(true);
+    register(&ctx, "t", Adapter::Rename, &[("renamed", DataType::Int64)]).await;
+    let sql = "SELECT renamed FROM t ORDER BY renamed";
+    assert_eq!(rows(&ctx, sql).await, ["1", "2"]);
+    assert!(!plan(&ctx, sql).await.contains("SortExec"));
 }

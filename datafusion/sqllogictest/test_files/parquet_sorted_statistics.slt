@@ -485,9 +485,8 @@ NULL
 2
 3
 
-# Declaring INT over files that store BIGINT leaves the file statistics
-# without usable min/max values or null counts. The files cannot be proven
-# sorted.
+# The table declares INT over files that store BIGINT. The bounds of each file fit
+# in INT, so they prove that the files are sorted when read in the order 2, 1.
 query I
 COPY (SELECT * FROM (VALUES (100), (200)) AS t(a))
 TO 'test_files/scratch/parquet_sorted_statistics/cast_bounds/1.parquet'
