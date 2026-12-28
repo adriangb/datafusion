@@ -22,7 +22,9 @@ use datafusion_expr::utils::{
 };
 use datafusion_expr::{BinaryExpr, Expr, LogicalPlan, Operator, Projection, or};
 
-use crate::push_down_filter::{replace_cols_by_column, unalias};
+use crate::push_down_filter::{
+    partition_bloated_predicates, replace_cols_by_column, unalias,
+};
 use crate::simplify_expressions::{ExprSimplifier, SimplifyContext};
 
 /// For each `OR` predicate kept above `projection` because inlining it would
@@ -114,7 +116,12 @@ pub(crate) fn weaken_bloated_predicates(
         }
     }
 
-    Ok(weakened)
+    // Each weaker filter uses a computed column once, and that use is free
+    // whatever the size of the expression. Several kept `OR`s on the same column
+    // can still add up to too many copies.
+    let (pushable, _) =
+        partition_bloated_predicates(weakened, pushable_map, std::iter::empty());
+    Ok(pushable)
 }
 
 /// Returns literals such that `expr` implies `column IN (literals)`, or `None`
