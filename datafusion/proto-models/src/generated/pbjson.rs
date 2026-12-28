@@ -21358,9 +21358,6 @@ impl serde::Serialize for PhysicalDynamicFilterNode {
         if !self.children.is_empty() {
             len += 1;
         }
-        if !self.remapped_children.is_empty() {
-            len += 1;
-        }
         if self.generation != 0 {
             len += 1;
         }
@@ -21373,9 +21370,6 @@ impl serde::Serialize for PhysicalDynamicFilterNode {
         let mut struct_ser = serializer.serialize_struct("datafusion.PhysicalDynamicFilterNode", len)?;
         if !self.children.is_empty() {
             struct_ser.serialize_field("children", &self.children)?;
-        }
-        if !self.remapped_children.is_empty() {
-            struct_ser.serialize_field("remappedChildren", &self.remapped_children)?;
         }
         if self.generation != 0 {
             #[allow(clippy::needless_borrow)]
@@ -21399,8 +21393,6 @@ impl<'de> serde::Deserialize<'de> for PhysicalDynamicFilterNode {
     {
         const FIELDS: &[&str] = &[
             "children",
-            "remapped_children",
-            "remappedChildren",
             "generation",
             "inner_expr",
             "innerExpr",
@@ -21411,7 +21403,6 @@ impl<'de> serde::Deserialize<'de> for PhysicalDynamicFilterNode {
         #[allow(clippy::enum_variant_names)]
         enum GeneratedField {
             Children,
-            RemappedChildren,
             Generation,
             InnerExpr,
             IsComplete,
@@ -21437,7 +21428,6 @@ impl<'de> serde::Deserialize<'de> for PhysicalDynamicFilterNode {
                     {
                         match value {
                             "children" => Ok(GeneratedField::Children),
-                            "remappedChildren" | "remapped_children" => Ok(GeneratedField::RemappedChildren),
                             "generation" => Ok(GeneratedField::Generation),
                             "innerExpr" | "inner_expr" => Ok(GeneratedField::InnerExpr),
                             "isComplete" | "is_complete" => Ok(GeneratedField::IsComplete),
@@ -21461,7 +21451,6 @@ impl<'de> serde::Deserialize<'de> for PhysicalDynamicFilterNode {
                     V: serde::de::MapAccess<'de>,
             {
                 let mut children__ = None;
-                let mut remapped_children__ = None;
                 let mut generation__ = None;
                 let mut inner_expr__ = None;
                 let mut is_complete__ = None;
@@ -21472,12 +21461,6 @@ impl<'de> serde::Deserialize<'de> for PhysicalDynamicFilterNode {
                                 return Err(serde::de::Error::duplicate_field("children"));
                             }
                             children__ = Some(map_.next_value()?);
-                        }
-                        GeneratedField::RemappedChildren => {
-                            if remapped_children__.is_some() {
-                                return Err(serde::de::Error::duplicate_field("remappedChildren"));
-                            }
-                            remapped_children__ = Some(map_.next_value()?);
                         }
                         GeneratedField::Generation => {
                             if generation__.is_some() {
@@ -21503,7 +21486,6 @@ impl<'de> serde::Deserialize<'de> for PhysicalDynamicFilterNode {
                 }
                 Ok(PhysicalDynamicFilterNode {
                     children: children__.unwrap_or_default(),
-                    remapped_children: remapped_children__.unwrap_or_default(),
                     generation: generation__.unwrap_or_default(),
                     inner_expr: inner_expr__,
                     is_complete: is_complete__.unwrap_or_default(),
@@ -21511,6 +21493,99 @@ impl<'de> serde::Deserialize<'de> for PhysicalDynamicFilterNode {
             }
         }
         deserializer.deserialize_struct("datafusion.PhysicalDynamicFilterNode", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for PhysicalDynamicFilterSlotNode {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.index != 0 {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.PhysicalDynamicFilterSlotNode", len)?;
+        if self.index != 0 {
+            struct_ser.serialize_field("index", &self.index)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for PhysicalDynamicFilterSlotNode {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "index",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            Index,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "index" => Ok(GeneratedField::Index),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = PhysicalDynamicFilterSlotNode;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.PhysicalDynamicFilterSlotNode")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<PhysicalDynamicFilterSlotNode, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut index__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::Index => {
+                            if index__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("index"));
+                            }
+                            index__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                    }
+                }
+                Ok(PhysicalDynamicFilterSlotNode {
+                    index: index__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.PhysicalDynamicFilterSlotNode", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for PhysicalExprNode {
@@ -21616,6 +21691,9 @@ impl serde::Serialize for PhysicalExprNode {
                 physical_expr_node::ExprType::LiteralWithMetadata(v) => {
                     struct_ser.serialize_field("literalWithMetadata", v)?;
                 }
+                physical_expr_node::ExprType::DynamicFilterSlot(v) => {
+                    struct_ser.serialize_field("dynamicFilterSlot", v)?;
+                }
             }
         }
         struct_ser.end()
@@ -21677,6 +21755,8 @@ impl<'de> serde::Deserialize<'de> for PhysicalExprNode {
             "sqlSimilarToPattern",
             "literal_with_metadata",
             "literalWithMetadata",
+            "dynamic_filter_slot",
+            "dynamicFilterSlot",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -21709,6 +21789,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalExprNode {
             RangeExpr,
             SqlSimilarToPattern,
             LiteralWithMetadata,
+            DynamicFilterSlot,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -21758,6 +21839,7 @@ impl<'de> serde::Deserialize<'de> for PhysicalExprNode {
                             "rangeExpr" | "range_expr" => Ok(GeneratedField::RangeExpr),
                             "sqlSimilarToPattern" | "sql_similar_to_pattern" => Ok(GeneratedField::SqlSimilarToPattern),
                             "literalWithMetadata" | "literal_with_metadata" => Ok(GeneratedField::LiteralWithMetadata),
+                            "dynamicFilterSlot" | "dynamic_filter_slot" => Ok(GeneratedField::DynamicFilterSlot),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -21976,6 +22058,13 @@ impl<'de> serde::Deserialize<'de> for PhysicalExprNode {
                                 return Err(serde::de::Error::duplicate_field("literalWithMetadata"));
                             }
                             expr_type__ = map_.next_value::<::std::option::Option<_>>()?.map(physical_expr_node::ExprType::LiteralWithMetadata)
+;
+                        }
+                        GeneratedField::DynamicFilterSlot => {
+                            if expr_type__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("dynamicFilterSlot"));
+                            }
+                            expr_type__ = map_.next_value::<::std::option::Option<_>>()?.map(physical_expr_node::ExprType::DynamicFilterSlot)
 ;
                         }
                     }

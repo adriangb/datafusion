@@ -1086,6 +1086,7 @@ message PhysicalExprNode {
     PhysicalRangeExprNode range_expr = 27;
     PhysicalSqlSimilarToPatternNode sql_similar_to_pattern = 28;
     PhysicalLiteralNode literal_with_metadata = 29;
+    PhysicalDynamicFilterSlotNode dynamic_filter_slot = 31;
   }
 }
 
@@ -1096,10 +1097,15 @@ message PhysicalLiteralNode {
 
 message PhysicalDynamicFilterNode {
   repeated PhysicalExprNode children = 1;
-  repeated PhysicalExprNode remapped_children = 2;
+  reserved 2;
+  reserved "remapped_children";
   uint64 generation = 3;
   PhysicalExprNode inner_expr = 4;
   bool is_complete = 5;
+}
+
+message PhysicalDynamicFilterSlotNode {
+  uint32 index = 1;
 }
 
 message PhysicalSqlSimilarToPatternNode {

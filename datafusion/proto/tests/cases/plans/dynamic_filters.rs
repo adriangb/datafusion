@@ -1236,3 +1236,326 @@ async fn test_roundtrip_copies_have_independent_dynamic_filters() -> Result<()> 
 
     Ok(())
 }
+
+/// Regression test for <https://github.com/apache/datafusion/issues/28819>:
+/// deserializing a remapped dynamic filter after updating it with an `InListExpr`.
+#[test]
+fn roundtrip_remapped_dynamic_filter_after_update() -> Result<()> {
+    use arrow::array::{BooleanArray, Int64Array};
+    use datafusion_physical_expr::expressions::InListExpr;
+
+    let field = |name| Field::new(name, DataType::Int64, false);
+    let join = Schema::new(vec![field("a"), field("b"), field("id")]);
+    let scan = Arc::new(Schema::new(vec![field("id")]));
+    let key: Arc<dyn PhysicalExpr> = Arc::new(Column::new("id", 2));
+    let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::clone(&key)],
+        lit(true),
+    ));
+    let consumer =
+        Arc::clone(&filter).with_new_children(vec![Arc::new(Column::new("id", 0))])?;
+
+    filter.update(Arc::new(InListExpr::try_new(
+        key,
+        vec![lit(1_i64), lit(2_i64)],
+        false,
+        &join,
+    )?))?;
+
+    let codec = DefaultPhysicalExtensionCodec {};
+    let converter = DefaultPhysicalProtoConverter {};
+    let proto = converter.physical_expr_to_proto(&consumer, &codec)?;
+    let ctx = SessionContext::new().task_ctx();
+    let decode_ctx = PhysicalPlanDecodeContext::new(&ctx, &codec);
+    let decoded = converter.proto_to_physical_expr(&proto, &scan, &decode_ctx)?;
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(&scan),
+        vec![Arc::new(Int64Array::from(vec![1, 3, 2]))],
+    )?;
+    let actual = decoded.evaluate(&batch)?.into_array(3)?;
+    assert_eq!(
+        actual.as_ref(),
+        &BooleanArray::from(vec![true, false, true])
+    );
+    Ok(())
+}
+
+/// Swapped columns with distinct types at the same indices must decode against
+/// the slot schema (not `ctx.schema()`) and must not double-remap on `current()`.
+#[test]
+fn roundtrip_swapped_columns_dynamic_filter_with_in_list() -> Result<()> {
+    use arrow::array::{BooleanArray, Int64Array, StringArray};
+    use datafusion_physical_expr::expressions::InListExpr;
+
+    let join = Schema::new(vec![
+        Field::new("a", DataType::Utf8, false),
+        Field::new("b", DataType::Int64, false),
+    ]);
+    let scan = Arc::new(Schema::new(vec![
+        Field::new("b", DataType::Int64, false),
+        Field::new("a", DataType::Utf8, false),
+    ]));
+    let col_a_join: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+    let col_b_join: Arc<dyn PhysicalExpr> = Arc::new(Column::new("b", 1));
+    let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::clone(&col_a_join), Arc::clone(&col_b_join)],
+        lit(true),
+    ));
+    let consumer = Arc::clone(&filter).with_new_children(vec![
+        Arc::new(Column::new("a", 1)),
+        Arc::new(Column::new("b", 0)),
+    ])?;
+
+    let pred = Arc::new(BinaryExpr::new(
+        Arc::new(InListExpr::try_new(
+            col_a_join,
+            vec![lit("foo"), lit("bar")],
+            false,
+            &join,
+        )?),
+        Operator::And,
+        Arc::new(InListExpr::try_new(
+            col_b_join,
+            vec![lit(10_i64), lit(20_i64)],
+            false,
+            &join,
+        )?),
+    ));
+    filter.update(pred)?;
+
+    let codec = DefaultPhysicalExtensionCodec {};
+    let converter = DefaultPhysicalProtoConverter {};
+    let proto = converter.physical_expr_to_proto(&consumer, &codec)?;
+    let ctx = SessionContext::new().task_ctx();
+    let decode_ctx = PhysicalPlanDecodeContext::new(&ctx, &codec);
+    let decoded = converter.proto_to_physical_expr(&proto, &scan, &decode_ctx)?;
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(&scan),
+        vec![
+            Arc::new(Int64Array::from(vec![10, 10, 30])),
+            Arc::new(StringArray::from(vec!["foo", "baz", "bar"])),
+        ],
+    )?;
+    let actual = decoded.evaluate(&batch)?.into_array(3)?;
+    assert_eq!(
+        actual.as_ref(),
+        &BooleanArray::from(vec![true, false, false])
+    );
+    Ok(())
+}
+
+/// Non-injective remappings (`[a@0, b@1] -> [x@0, x@0]`) and compound
+/// expressions whose producer and consumer tree shapes differ
+/// (`a@2 + 1 <-> computed@0`) roundtrip cleanly.
+#[test]
+fn roundtrip_non_injective_and_compound_remapped_dynamic_filter() -> Result<()> {
+    use arrow::array::{BooleanArray, Int64Array};
+    use datafusion_physical_expr::expressions::InListExpr;
+
+    let field = |name| Field::new(name, DataType::Int64, false);
+    let codec = DefaultPhysicalExtensionCodec {};
+    let converter = DefaultPhysicalProtoConverter {};
+    let ctx = SessionContext::new().task_ctx();
+    let decode_ctx = PhysicalPlanDecodeContext::new(&ctx, &codec);
+
+    // 1. Non-injective: [a@0, b@1] -> [x@0, x@0]
+    let join = Schema::new(vec![field("a"), field("b")]);
+    let scan = Arc::new(Schema::new(vec![field("x")]));
+    let col_a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+    let col_b: Arc<dyn PhysicalExpr> = Arc::new(Column::new("b", 1));
+    let col_x: Arc<dyn PhysicalExpr> = Arc::new(Column::new("x", 0));
+    let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::clone(&col_a), Arc::clone(&col_b)],
+        lit(true),
+    ));
+    let consumer =
+        Arc::clone(&filter).with_new_children(vec![Arc::clone(&col_x), col_x])?;
+    filter.update(Arc::new(BinaryExpr::new(
+        Arc::new(InListExpr::try_new(
+            col_a,
+            vec![lit(1_i64), lit(2_i64)],
+            false,
+            &join,
+        )?),
+        Operator::And,
+        Arc::new(InListExpr::try_new(
+            col_b,
+            vec![lit(2_i64), lit(3_i64)],
+            false,
+            &join,
+        )?),
+    )))?;
+
+    let proto = converter.physical_expr_to_proto(&consumer, &codec)?;
+    let decoded = converter.proto_to_physical_expr(&proto, &scan, &decode_ctx)?;
+    let batch = RecordBatch::try_new(
+        Arc::clone(&scan),
+        vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+    )?;
+    let actual = decoded.evaluate(&batch)?.into_array(3)?;
+    assert_eq!(
+        actual.as_ref(),
+        &BooleanArray::from(vec![false, true, false])
+    );
+
+    // 2. Compound producer key `a@2 + 1` remapped to bare column `computed@0`
+    let wide_join = Schema::new(vec![field("u"), field("v"), field("a")]);
+    let computed_scan = Arc::new(Schema::new(vec![field("computed")]));
+    let compound_key: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("a", 2)),
+        Operator::Plus,
+        lit(1_i64),
+    ));
+    let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::clone(&compound_key)],
+        lit(true),
+    ));
+    let consumer = Arc::clone(&filter)
+        .with_new_children(vec![Arc::new(Column::new("computed", 0))])?;
+    filter.update(Arc::new(InListExpr::try_new(
+        compound_key,
+        vec![lit(10_i64), lit(20_i64)],
+        false,
+        &wide_join,
+    )?))?;
+
+    let proto = converter.physical_expr_to_proto(&consumer, &codec)?;
+    let decoded =
+        converter.proto_to_physical_expr(&proto, &computed_scan, &decode_ctx)?;
+    let batch = RecordBatch::try_new(
+        Arc::clone(&computed_scan),
+        vec![Arc::new(Int64Array::from(vec![10, 15, 20]))],
+    )?;
+    let actual = decoded.evaluate(&batch)?.into_array(3)?;
+    assert_eq!(
+        actual.as_ref(),
+        &BooleanArray::from(vec![true, false, true])
+    );
+
+    Ok(())
+}
+
+/// Full plan roundtrip with `DeduplicatingProtoConverter` after updating a
+/// shared dynamic filter with an `InListExpr`. The remapped consumer scan is
+/// deserialized before the producer, and both views must stay linked and
+/// evaluate accurately against their own schemas.
+#[test]
+fn roundtrip_dedup_plan_after_in_list_update() -> Result<()> {
+    use arrow::array::{BooleanArray, Int64Array};
+    use datafusion_physical_expr::expressions::InListExpr;
+
+    let field = |name| Field::new(name, DataType::Int64, false);
+    let scan_schema = Arc::new(Schema::new(vec![field("id")]));
+    let proj_schema = Arc::new(Schema::new(vec![field("a"), field("b"), field("id")]));
+
+    let key_proj: Arc<dyn PhysicalExpr> = Arc::new(Column::new("id", 2));
+    let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::clone(&key_proj)],
+        lit(true),
+    ));
+    let scan_filter =
+        Arc::clone(&filter).with_new_children(vec![Arc::new(Column::new("id", 0))])?;
+
+    // Populate the filter BEFORE serializing the plan.
+    filter.update(Arc::new(InListExpr::try_new(
+        Arc::clone(&key_proj),
+        vec![lit(1_i64), lit(2_i64)],
+        false,
+        &proj_schema,
+    )?))?;
+
+    let file_source = Arc::new(
+        ParquetSource::new(Arc::clone(&scan_schema)).with_predicate(scan_filter),
+    );
+    let scan_config =
+        FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), file_source)
+            .with_file_groups(vec![FileGroup::new(vec![PartitionedFile::new(
+                "/path/to/file.parquet".to_string(),
+                1024,
+            )])])
+            .build();
+    let data_source_exec =
+        DataSourceExec::from_data_source(scan_config) as Arc<dyn ExecutionPlan>;
+
+    let projection_exec = Arc::new(ProjectionExec::try_new(
+        vec![
+            ProjectionExpr {
+                expr: lit(0_i64),
+                alias: "a".to_string(),
+            },
+            ProjectionExpr {
+                expr: lit(0_i64),
+                alias: "b".to_string(),
+            },
+            ProjectionExpr {
+                expr: Arc::new(Column::new("id", 0)) as Arc<dyn PhysicalExpr>,
+                alias: "id".to_string(),
+            },
+        ],
+        data_source_exec,
+    )?) as Arc<dyn ExecutionPlan>;
+    let filter_exec = Arc::new(FilterExec::try_new(
+        Arc::clone(&filter) as Arc<dyn PhysicalExpr>,
+        projection_exec,
+    )?) as Arc<dyn ExecutionPlan>;
+
+    let codec = DefaultPhysicalExtensionCodec {};
+    let converter = DeduplicatingProtoConverter {};
+    let proto = converter.execution_plan_to_proto(&filter_exec, &codec)?;
+    let ctx = SessionContext::new().task_ctx();
+    let decode_ctx = PhysicalPlanDecodeContext::new(ctx.as_ref(), &codec);
+    let deserialized = converter.proto_to_execution_plan(&proto, &decode_ctx)?;
+
+    let outer_filter = deserialized
+        .downcast_ref::<FilterExec>()
+        .expect("Expected FilterExec");
+    let producer_df = Arc::clone(outer_filter.predicate());
+    let consumer_df = parquet_source_predicate(
+        outer_filter
+            .input()
+            .downcast_ref::<ProjectionExec>()
+            .expect("Expected ProjectionExec")
+            .input(),
+    );
+
+    // Evaluate both views against their respective schemas.
+    let proj_batch = RecordBatch::try_new(
+        Arc::clone(&proj_schema),
+        vec![
+            Arc::new(Int64Array::from(vec![0, 0, 0])),
+            Arc::new(Int64Array::from(vec![0, 0, 0])),
+            Arc::new(Int64Array::from(vec![1, 3, 2])),
+        ],
+    )?;
+    let scan_batch = RecordBatch::try_new(
+        Arc::clone(&scan_schema),
+        vec![Arc::new(Int64Array::from(vec![1, 3, 2]))],
+    )?;
+    assert_eq!(
+        producer_df.evaluate(&proj_batch)?.into_array(3)?.as_ref(),
+        &BooleanArray::from(vec![true, false, true])
+    );
+    assert_eq!(
+        consumer_df.evaluate(&scan_batch)?.into_array(3)?.as_ref(),
+        &BooleanArray::from(vec![true, false, true])
+    );
+
+    // Post-deserialization update on the producer must propagate to the consumer.
+    producer_df
+        .downcast_ref::<DynamicFilterPhysicalExpr>()
+        .expect("Expected DynamicFilterPhysicalExpr")
+        .update(Arc::new(InListExpr::try_new(
+            key_proj,
+            vec![lit(3_i64)],
+            false,
+            &proj_schema,
+        )?))?;
+    assert_eq!(
+        consumer_df.evaluate(&scan_batch)?.into_array(3)?.as_ref(),
+        &BooleanArray::from(vec![false, true, false])
+    );
+
+    Ok(())
+}

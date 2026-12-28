@@ -710,6 +710,19 @@ pub mod proto_decode {
             self.schema
         }
 
+        /// Return a new decode context bound to a different [`Schema`] while
+        /// sharing the same underlying decoder (preserving session state and
+        /// deduplication caches).
+        pub fn with_schema<'b>(
+            &'b self,
+            schema: &'b Schema,
+        ) -> PhysicalExprDecodeCtx<'b> {
+            PhysicalExprDecodeCtx {
+                schema,
+                decoder: self.decoder,
+            }
+        }
+
         /// The session this decode runs under, if the decoder supplied one
         /// and it is a `T`.
         ///

@@ -20,7 +20,9 @@ use crate::expressions::lit;
 use datafusion_expr::ColumnarValue;
 use datafusion_expr_common::dyn_eq::DynHash;
 
+mod slot;
 mod tracker;
+pub use slot::DynamicFilterSlot;
 pub use tracker::{DynamicFilterTracker, DynamicFilterTracking};
 
 /// Per-generation cache of the remapped current expression for
@@ -55,23 +57,22 @@ impl FilterState {
 ///
 /// [Dynamic Filters: Passing Information Between Operators During Execution for 25x Faster Queries blog]: https://datafusion.apache.org/blog/2025/09/10/dynamic-filters
 pub struct DynamicFilterPhysicalExpr {
-    /// The original children of this PhysicalExpr, if any.
-    /// This is necessary because the dynamic filter may be initialized with a placeholder (e.g. `lit(true)`)
-    /// and later remapped to the actual expressions that are being filtered.
-    /// But we need to know the children (e.g. columns referenced in the expression) ahead of time to evaluate the expression correctly.
+    /// The child expressions of this `DynamicFilterPhysicalExpr` in its local
+    /// operator schema.
+    ///
+    /// The shared inner expression is parameterized over positional
+    /// [`DynamicFilterSlot`]s (`0..children.len()`), and [`Self::current`]
+    /// instantiates each `DynamicFilterSlot(i)` with `children[i]`.
     children: Vec<Arc<dyn PhysicalExpr>>,
-    /// If any of the children were remapped / modified (e.g. to adjust for projections) we need to keep track of the new children
-    /// so that when we update `current()` in subsequent iterations we can re-apply the replacements.
-    remapped_children: Option<Vec<Arc<dyn PhysicalExpr>>>,
-    /// Cache of the last (generation, remapped-expression) pair returned by
+    /// Cache of the last (generation, instantiated-expression) pair returned by
     /// [`Self::current`]. `current()` is hot on the per-batch RowFilter path;
     /// when the inner generation hasn't changed (common — updates fire once
     /// per HashJoin build or once per TopK threshold refresh, but `evaluate`
-    /// is called per batch), the cache serves the remapped expression
-    /// without re-running the tree walk in
-    /// [`Self::remap_children`]. Invalidated by the generation bump in
-    /// `update()` or `update_from()`, and populated with `None` on
-    /// `with_new_children` (each derived filter owns its own cache).
+    /// is called per batch), the cache serves the instantiated expression
+    /// without re-running the tree walk in [`Self::instantiate`]. Invalidated
+    /// by the generation bump in `update()` or `update_from()`, and populated
+    /// with `None` on `with_new_children` (each derived filter owns its own
+    /// cache).
     current_cache: CurrentExprCache,
     /// The source of dynamic filters.
     inner: Arc<RwLock<Inner>>,
@@ -92,7 +93,6 @@ impl std::fmt::Debug for DynamicFilterPhysicalExpr {
         // `datafusion-proto`) compare `format!("{:?}", ..)` output.
         f.debug_struct("DynamicFilterPhysicalExpr")
             .field("children", &self.children)
-            .field("remapped_children", &self.remapped_children)
             .field("inner", &self.inner)
             .field("state_watch", &self.state_watch)
             .field("data_type", &self.data_type)
@@ -158,7 +158,6 @@ impl Hash for DynamicFilterPhysicalExpr {
         // the Hash/Eq contract when the underlying expression can change.
         Arc::as_ptr(&self.inner).hash(state);
         self.children.dyn_hash(state);
-        self.remapped_children.dyn_hash(state);
     }
 }
 
@@ -168,9 +167,7 @@ impl PartialEq for DynamicFilterPhysicalExpr {
         // AND have the same children configuration.
         // This is consistent with Hash using Arc::as_ptr.
         // See issue #19641 for details on the Hash/Eq contract violation fix.
-        Arc::ptr_eq(&self.inner, &other.inner)
-            && self.children == other.children
-            && self.remapped_children == other.remapped_children
+        Arc::ptr_eq(&self.inner, &other.inner) && self.children == other.children
     }
 }
 
@@ -214,11 +211,12 @@ impl DynamicFilterPhysicalExpr {
         children: Vec<Arc<dyn PhysicalExpr>>,
         inner: Arc<dyn PhysicalExpr>,
     ) -> Self {
+        let parameterized = Self::parameterize(&children, inner)
+            .expect("parameterizing initial dynamic filter expression should not fail");
         let (state_watch, _) = watch::channel(FilterState::InProgress { generation: 1 });
         Self {
             children,
-            remapped_children: None, // Initially no remapped children
-            inner: Arc::new(RwLock::new(Inner::new(inner))),
+            inner: Arc::new(RwLock::new(Inner::new(parameterized))),
             current_cache: Arc::new(RwLock::new(None)),
             state_watch,
             data_type: Arc::new(RwLock::new(None)),
@@ -226,37 +224,57 @@ impl DynamicFilterPhysicalExpr {
         }
     }
 
-    fn remap_children(
+    /// Replace occurrences of `children[i]` in `expr` with
+    /// [`DynamicFilterSlot::new(i)`] so the shared inner expression does not
+    /// depend on any operator's schema.
+    fn parameterize(
         children: &[Arc<dyn PhysicalExpr>],
-        remapped_children: Option<&Vec<Arc<dyn PhysicalExpr>>>,
         expr: Arc<dyn PhysicalExpr>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        if let Some(remapped_children) = remapped_children {
-            // Remap the children to the new children
-            // of the expression.
-            // Visit parents first: one child may contain another (e.g. sort
-            // keys `CASE WHEN b ... END` and `b`), and remapping the inner one
-            // first would stop the outer one from matching.
-            expr.transform_down(|child| {
-                // Check if this is any of our original children
-                if let Some(pos) =
-                    children.iter().position(|c| c.as_ref() == child.as_ref())
-                {
-                    // If so, remap it to the current children
-                    // of the expression. The replacement already refers to
-                    // the new input, so do not look for children inside it.
-                    let new_child = Arc::clone(&remapped_children[pos]);
-                    Ok(Transformed::new(new_child, true, TreeNodeRecursion::Jump))
-                } else {
-                    // Otherwise, just return the expression
-                    Ok(Transformed::no(child))
-                }
-            })
-            .data()
-        } else {
-            // If we don't have any remapped children, just return the expression
-            Ok(Arc::clone(&expr))
+        if children.is_empty() {
+            return Ok(expr);
         }
+        // Visit parents first: one child may contain another (e.g. sort
+        // keys `CASE WHEN b ... END` and `b`), and replacing the inner one
+        // first would stop the outer one from matching.
+        expr.transform_down(|node| {
+            if let Some(pos) = children.iter().position(|c| c.as_ref() == node.as_ref()) {
+                let slot: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterSlot::new(pos));
+                Ok(Transformed::new(slot, true, TreeNodeRecursion::Jump))
+            } else {
+                Ok(Transformed::no(node))
+            }
+        })
+        .data()
+    }
+
+    /// Substitute each [`DynamicFilterSlot(i)`] in `expr` with `children[i]`.
+    fn instantiate(
+        children: &[Arc<dyn PhysicalExpr>],
+        expr: Arc<dyn PhysicalExpr>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        if children.is_empty() {
+            return Ok(expr);
+        }
+        expr.transform_down(|node| {
+            if let Some(slot) = node.downcast_ref::<DynamicFilterSlot>() {
+                let Some(replacement) = children.get(slot.index()) else {
+                    return internal_err!(
+                        "DynamicFilterSlot index {} out of bounds for {} children",
+                        slot.index(),
+                        children.len()
+                    );
+                };
+                Ok(Transformed::new(
+                    Arc::clone(replacement),
+                    true,
+                    TreeNodeRecursion::Jump,
+                ))
+            } else {
+                Ok(Transformed::no(node))
+            }
+        })
+        .data()
     }
 
     /// Get the current generation of the expression.
@@ -286,18 +304,17 @@ impl DynamicFilterPhysicalExpr {
         {
             return Ok(Arc::clone(cached_expr));
         }
-        // Slow path: (re)compute the remap and store it under a write lock.
-        let remapped =
-            Self::remap_children(&self.children, self.remapped_children.as_ref(), expr)?;
+        // Slow path: (re)instantiate slots for this view's children and cache.
+        let instantiated = Self::instantiate(&self.children, expr)?;
         // Only publish our result if it is strictly newer than whatever is
         // currently cached. Without this guard a slow computation that
         // observed an older `inner` could clobber a newer entry that a
         // concurrent caller has already published (see #23532 review), which
-        // would force subsequent readers to redo the remap for the newer
+        // would force subsequent readers to redo instantiation for the newer
         // generation. Same-generation writes are also skipped: the cached
-        // and about-to-write remaps are semantically identical (same input
-        // expression, same remapped_children), so overwriting is redundant
-        // and only wastes a write-lock take.
+        // and about-to-write results are semantically identical (same input
+        // expression, same children), so overwriting is redundant and only
+        // wastes a write-lock take.
         {
             let mut cache = self.current_cache.write();
             let should_write = match cache.as_ref() {
@@ -305,28 +322,20 @@ impl DynamicFilterPhysicalExpr {
                 None => true,
             };
             if should_write {
-                *cache = Some((generation, Arc::clone(&remapped)));
+                *cache = Some((generation, Arc::clone(&instantiated)));
             }
         }
-        Ok(remapped)
+        Ok(instantiated)
     }
 
     /// Update the current expression and notify all waiters.
-    /// Any children of this expression must be a subset of the original children
-    /// passed to the constructor.
+    /// Any children of this expression must be a subset of this filter's
+    /// children.
     /// This should be called e.g.:
     /// - When we've computed the probe side's hash table in a HashJoinExec
     /// - After every batch is processed if we update the TopK heap in a SortExec using a TopK approach.
     pub fn update(&self, new_expr: Arc<dyn PhysicalExpr>) -> Result<()> {
-        // Remap the children of the new expression to match the original children
-        // We still do this again in `current()` but doing it preventively here
-        // reduces the work needed in some cases if `current()` is called multiple times
-        // and the same externally facing `PhysicalExpr` is used for both `with_new_children` and `update()`.`
-        let new_expr = Self::remap_children(
-            &self.children,
-            self.remapped_children.as_ref(),
-            new_expr,
-        )?;
+        let new_expr = Self::parameterize(&self.children, new_expr)?;
 
         let mut current = self.inner.write();
         current.generation += 1;
@@ -501,16 +510,11 @@ impl DynamicFilterPhysicalExpr {
     /// Rebuild a `DynamicFilterPhysicalExpr` from its stored parts. Used by
     /// proto deserialization.
     #[cfg(any(test, feature = "proto"))]
-    fn from_parts(
-        children: Vec<Arc<dyn PhysicalExpr>>,
-        remapped_children: Option<Vec<Arc<dyn PhysicalExpr>>>,
-        inner: Inner,
-    ) -> Self {
+    fn from_parts(children: Vec<Arc<dyn PhysicalExpr>>, inner: Inner) -> Self {
         let (state_watch, _) = watch::channel(inner.state());
 
         Self {
             children,
-            remapped_children,
             inner: Arc::new(RwLock::new(inner)),
             current_cache: Arc::new(RwLock::new(None)),
             state_watch,
@@ -522,25 +526,26 @@ impl DynamicFilterPhysicalExpr {
 
 impl PhysicalExpr for DynamicFilterPhysicalExpr {
     fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
-        self.remapped_children
-            .as_ref()
-            .unwrap_or(&self.children)
-            .iter()
-            .collect()
+        self.children.iter().collect()
     }
 
     fn with_new_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        let remapped_children = (children != self.children).then_some(children);
+        if children.len() != self.children.len() {
+            return internal_err!(
+                "DynamicFilterPhysicalExpr expected {} children, got {}",
+                self.children.len(),
+                children.len()
+            );
+        }
         Ok(Arc::new(Self {
-            children: self.children.clone(),
-            remapped_children,
+            children,
             // Note: expression_id is preserved
             inner: Arc::clone(&self.inner),
-            // Fresh cache per derived filter — remap depends on this
-            // instance's `remapped_children`, which just changed.
+            // Fresh cache per derived filter — slot instantiation depends on
+            // this instance's `children`, which just changed.
             current_cache: Arc::new(RwLock::new(None)),
             state_watch: self.state_watch.clone(),
             data_type: Arc::clone(&self.data_type),
@@ -635,7 +640,6 @@ impl PhysicalExpr for DynamicFilterPhysicalExpr {
 
         let Self {
             children,
-            remapped_children,
             current_cache: _, // Runtime cache, repopulated by current().
             inner,
             state_watch: _, // Runtime channel, recreated from inner state by from_parts().
@@ -647,14 +651,6 @@ impl PhysicalExpr for DynamicFilterPhysicalExpr {
             .iter()
             .map(|c| ctx.encode_child(c))
             .collect::<Result<Vec<_>>>()?;
-
-        let remapped_children = match remapped_children {
-            Some(remapped) => remapped
-                .iter()
-                .map(|c| ctx.encode_child(c))
-                .collect::<Result<Vec<_>>>()?,
-            None => vec![],
-        };
 
         let Inner {
             expression_id,
@@ -669,7 +665,6 @@ impl PhysicalExpr for DynamicFilterPhysicalExpr {
             expr_type: Some(ExprType::DynamicFilter(Box::new(
                 protobuf::PhysicalDynamicFilterNode {
                     children,
-                    remapped_children,
                     generation,
                     inner_expr: Some(inner_expr),
                     is_complete,
@@ -702,35 +697,32 @@ impl DynamicFilterPhysicalExpr {
         };
         let protobuf::PhysicalDynamicFilterNode {
             children,
-            remapped_children,
             generation,
             inner_expr,
             is_complete,
         } = df.as_ref();
 
-        // Decode original children
+        // Decode children in the local operator's schema.
         let children = children
             .iter()
             .map(|c| ctx.decode(c))
             .collect::<Result<Vec<_>>>()?;
 
-        // Decode remapped children (empty vec means None)
-        let remapped_children = if remapped_children.is_empty() {
-            None
-        } else {
-            Some(
-                remapped_children
-                    .iter()
-                    .map(|c| ctx.decode(c))
-                    .collect::<Result<Vec<_>>>()?,
-            )
-        };
-
-        // Decode the inner expression
+        // Decode the slot-parameterized inner expression against a slot schema
+        // whose i-th field is `children[i].return_field(ctx.schema())`.
         let inner_expr_proto = inner_expr.as_ref().ok_or_else(|| {
             internal_datafusion_err!("Missing inner_expr in PhysicalDynamicFilterNode")
         })?;
-        let inner_expr = ctx.decode(inner_expr_proto)?;
+        let inner_expr = if children.is_empty() {
+            ctx.decode(inner_expr_proto)?
+        } else {
+            let slot_fields = children
+                .iter()
+                .map(|c| c.return_field(ctx.schema()))
+                .collect::<Result<Vec<_>>>()?;
+            let slot_schema = Schema::new(slot_fields);
+            ctx.with_schema(&slot_schema).decode(inner_expr_proto)?
+        };
 
         // Restore the expression_id from the outer PhysicalExprNode
         let expression_id = expr_id.ok_or_else(|| {
@@ -746,11 +738,7 @@ impl DynamicFilterPhysicalExpr {
             is_complete: *is_complete,
         };
 
-        Ok(Arc::new(Self::from_parts(
-            children,
-            remapped_children,
-            inner,
-        )))
+        Ok(Arc::new(Self::from_parts(children, inner)))
     }
 }
 
@@ -853,21 +841,15 @@ static EXPR_ID_SOURCE: ExpressionIdAtomicCounter = ExpressionIdAtomicCounter::ne
 impl DynamicFilterPhysicalExpr {
     /// Create an independent copy with the same expression ID and current state.
     fn independent_copy_for_test(&self) -> Self {
-        Self::from_parts(
-            self.children.clone(),
-            self.remapped_children.clone(),
-            self.inner.read().clone(),
-        )
+        Self::from_parts(self.children.clone(), self.inner.read().clone())
     }
 
     /// Test-only clone that produces a fresh outer instance sharing the
     /// same `inner`. Used by the concurrent stress test to obtain a
-    /// standalone `Arc<Self>` without going through `with_new_children`
-    /// (which would clear `remapped_children`).
-    fn clone_with_remapped_children_for_test(&self) -> Self {
+    /// standalone `Arc<Self>`.
+    fn clone_shared_for_test(&self) -> Self {
         Self {
             children: self.children.clone(),
-            remapped_children: self.remapped_children.clone(),
             inner: Arc::clone(&self.inner),
             current_cache: Arc::new(RwLock::new(None)),
             state_watch: self.state_watch.clone(),
@@ -1543,15 +1525,10 @@ mod test {
         // Capture the parts and reconstruct. `expression_id` rides in `inner`.
         let reconstructed = DynamicFilterPhysicalExpr::from_parts(
             reassigned.children.to_vec(),
-            reassigned.remapped_children.as_ref().map(|r| r.to_vec()),
             reassigned.inner.read().clone(),
         );
 
         assert_eq!(reassigned.children, reconstructed.children);
-        assert_eq!(
-            reassigned.remapped_children,
-            reconstructed.remapped_children,
-        );
         assert_eq!(reassigned.expression_id(), reconstructed.expression_id());
         let r = reassigned.inner.read().clone();
         let c = reconstructed.inner.read().clone();
@@ -1655,13 +1632,14 @@ mod test {
         let derived = derived
             .downcast_ref::<DynamicFilterPhysicalExpr>()
             .expect("derived filter must be a DynamicFilterPhysicalExpr");
-        assert!(
-            derived.remapped_children.is_some(),
+        assert_eq!(
+            derived.children,
+            vec![col("a", &remapped_schema).unwrap()],
             "fixture must remap `a@0` to `a@1`",
         );
 
         // First call populates the cache. Second and third must return the
-        // *same* Arc — proving `remap_children` did not run again.
+        // *same* Arc — proving `instantiate` did not run again.
         let first = derived.current().unwrap();
         let second = derived.current().unwrap();
         let third = derived.current().unwrap();
@@ -1696,8 +1674,9 @@ mod test {
         let derived = derived
             .downcast_ref::<DynamicFilterPhysicalExpr>()
             .expect("derived filter must be a DynamicFilterPhysicalExpr");
-        assert!(
-            derived.remapped_children.is_some(),
+        assert_eq!(
+            derived.children,
+            vec![col("a", &remapped_schema).unwrap()],
             "fixture must remap `a@0` to `a@1`",
         );
 
@@ -1802,11 +1781,12 @@ mod test {
             derived
                 .downcast_ref::<DynamicFilterPhysicalExpr>()
                 .expect("derived is DynamicFilterPhysicalExpr")
-                .clone_with_remapped_children_for_test(),
+                .clone_shared_for_test(),
         );
 
-        assert!(
-            derived.remapped_children.is_some(),
+        assert_eq!(
+            derived.children,
+            vec![col("a", &remapped_schema).unwrap()],
             "fixture must remap `a@0` to `a@1`",
         );
 
