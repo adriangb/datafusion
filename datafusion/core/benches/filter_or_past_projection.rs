@@ -121,6 +121,38 @@ fn computed_after_plain_query(branches: usize) -> String {
     computed_query_with_prefix("tags = '' OR ", branches)
 }
 
+/// Every row matches the first branch, so a filter derived from the `OR` rejects
+/// nothing and is only extra work.
+fn computed_all_match_query(branches: usize) -> String {
+    let predicate = (0..branches)
+        .map(|i| {
+            let suffix = if i == 0 { String::new() } else { i.to_string() };
+            format!("(a = 'prod{suffix}' AND b IN ('v1{suffix}', 'v2{suffix}'))")
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    format!(
+        "SELECT a, b FROM ( \
+           SELECT split_part(split_part(tags, 'env:', 2), ',', 1) AS a, \
+                  split_part(split_part(tags, 'version:', 2), ',', 1) AS b \
+           FROM tags_t \
+         ) WHERE {predicate}"
+    )
+}
+
+/// `a` has more nodes than the inlining limit, so one copy is over it.
+fn computed_large_query(branches: usize) -> String {
+    let empty = vec!["substr(tags, 1, 0)"; 30].join(", ");
+    format!(
+        "SELECT a, b FROM ( \
+           SELECT concat(split_part(split_part(tags, 'service:', 2), ',', 1), {empty}) AS a, \
+                  split_part(split_part(tags, 'topic:', 2), ',', 1) AS b \
+           FROM tags_t \
+         ) WHERE {}",
+        or_predicate(branches)
+    )
+}
+
 fn plain_query(branches: usize) -> String {
     format!("SELECT a, b FROM plain_t WHERE {}", or_predicate(branches))
 }
@@ -132,6 +164,8 @@ fn criterion_benchmark(c: &mut Criterion) {
     let queries = [
         ("computed", computed_query as fn(usize) -> String),
         ("computed_after_plain", computed_after_plain_query),
+        ("computed_all_match", computed_all_match_query),
+        ("computed_large", computed_large_query),
         ("plain", plain_query),
     ];
 
