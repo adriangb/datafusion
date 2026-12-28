@@ -1486,7 +1486,7 @@ fn pushable_column_uses<'a>(
 /// `ProjectionExec::gather_filters_for_pushdown`: see
 /// [`exceeds_projection_inlining_bloat`]. `kept` are the predicates that stay
 /// above the projection for another reason.
-fn partition_bloated_predicates<'a>(
+pub(crate) fn partition_bloated_predicates<'a>(
     predicates: Vec<Expr>,
     pushable_map: &HashMap<Column, &Expr>,
     kept: impl IntoIterator<Item = &'a Expr>,
@@ -5909,6 +5909,30 @@ mod tests {
                 large_in_scan.in_list(values.clone(), false),
                 (col("test.b") + lit(1u32)).in_list(values, false),
             ],
+        );
+        Ok(())
+    }
+
+    /// Each `OR` implies its own `u IN (..)`. Together they would copy `u` once
+    /// per `OR`.
+    #[test]
+    fn weakened_filters_of_many_predicates_stay_within_limit() -> Result<()> {
+        let large = (0..60u32).fold(col("a"), |acc, _| acc + lit(1u32));
+        let predicate = (0..10u32)
+            .map(|i| {
+                uv_branches([(lit(i), lit(1u32)), (lit(i + 1), lit(2u32))].into_iter())
+            })
+            .reduce(and)
+            .unwrap();
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![large.alias("u"), (col("b") + lit(1u32)).alias("v")])?
+            .filter(predicate)?
+            .build()?;
+
+        // The `v` filters are all equal, so only one is left.
+        assert_filter_over_projection_scan(
+            &optimize_push_down_filter(plan)?,
+            &[(col("test.b") + lit(1u32)).in_list(vec![lit(1u32), lit(2u32)], false)],
         );
         Ok(())
     }
